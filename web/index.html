@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <title>TherapyBuddy - AI Rehab</title>
+  <link rel="manifest" href="manifest.json">
+
+  <!-- camera_utils is no longer needed: the page now owns getUserMedia + the frame loop. -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+  <script src="flutter_bootstrap.js" async></script>
+
+  <script>
+    // =====================================================================
+    // Shared state read by Flutter (lib/main.dart) through dart:js
+    // =====================================================================
+    window.isPersonDetected = false;
+    window.liveAngles = { knee: 0, shoulder: 0, elbow: 0, spine: 180, neck: 0 };
+    // Per-joint validity: false when the joint was not clearly visible recently.
+    window.anglesValid = { knee: false, shoulder: false, elbow: false, spine: false, neck: false };
+    window.trackingValid = false;        // true while a person is tracked and at least one angle is fresh
+    window.activeSide = 'left';          // anatomical side that is clearer to the camera
+    window.framingStatus = 'no_person';  // 'ok' | 'too_close' | 'low_light' | 'no_person'
+    window.cameraReady = false;
+    window.cameraError = '';             // '' | 'permission_denied' | 'no_camera' | 'mediapipe_not_loaded' | 'camera_error: ...'
+    window.lastGesture = '';             // '' | 'toggle_start_pause' | 'next_exercise' | 'head_nod_yes'
+    window.lastGestureTs = 0;
+    window.lastSpeechTranscript = '';    // Flutter clears it after reading; later phrases wait in a queue
+    window.lastSpeechTs = 0;
+    window.isListening = false;
+    window.speechSupported = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+    window.speechError = '';
+    window.shouldKeepListening = false;  // true while the continuous two-way voice coach wants the mic open
+    window.ttsSpeaking = false;          // true while the coach is speaking (mic is paused)
+    window.groqApiKey = '';              // set by Flutter: enables the Whisper (Groq) speech engine
+    window.useWhisperStt = true;         // false after repeated Whisper failures: browser recognition is used instead
+    window.sttEngine = 'browser';        // 'whisper' | 'browser' (engine actually in use)
+    window.userSpeaking = false;         // true while the microphone hears the person talking
+    window.speechProcessing = false;     // true while a finished utterance is being transcribed
+    window.interimSpeechTranscript = ''; // live partial text (browser engine only) for on-screen captions
+    window.lastSpeechLang = '';          // 'ar' | 'en' guessed from the last delivered transcript
+    window.requestedSpeechLang = '';
+    window.activeExerciseKind = 'knee';  // 'knee' | 'shoulder' | 'elbow' | 'spine' | 'neck' (set by Flutter)
+
+    // ---------------------------------------------------------------------
+    // Tuning
+    // ---------------------------------------------------------------------
+    const EMA_ALPHA = 0.4;             // landmark smoothing factor
+    const HAND_EMA_ALPHA = 0.45;       // smoothing for the 21 landmarks of each hand
+    const VIS_MIN = 0.6;               // min visibility for every joint used in an angle (0.55-0.65)
+    const SIDE_SWITCH_MARGIN = 0.08;   // hysteresis for left/right side switching
+    const ANGLE_STALE_MS = 500;        // an angle older than this is reported as invalid
+    const LOST_FRAMES_RESET = 5;       // consecutive empty frames before the smoothing buffer is dropped
+    const LEFT_IDX = [11, 13, 15, 23, 25, 27];
+    const RIGHT_IDX = [12, 14, 16, 24, 26, 28];
+
+    let smoothed = null;
+    let lostFrames = 0;
+    let frameW = 640, frameH = 480;    // actual canvas size, used to scale normalised coordinates
+    const angleTs = { knee: 0, shoulder: 0, elbow: 0, spine: 0, neck: 0 };
+
+    // ---------------------------------------------------------------------
+    // Angle maths — normalised x/y are scaled with the REAL canvas size so a
+    // non-square frame does not distort any angle. Calculations use the raw
+    // (un-mirrored) landmark coordinates; mirroring is a drawing-only effect.
+    // ---------------------------------------------------------------------
+    function interiorAngle(a, b, c) {
+      const v1x = (a.x - b.x) * frameW, v1y = (a.y - b.y) * frameH;
+      const v2x = (c.x - b.x) * frameW, v2y = (c.y - b.y) * frameH;
+      const dot = v1x * v2x + v1y * v2y;
+      const cross = v1x * v2y - v1y * v2x;
+      return Math.abs(Math.atan2(cross, dot) * 180.0 / Math.PI);   // 0..180
+    }
+
+    function visible(p) {
+      return !!p && (p.visibility === undefined || p.visibility >= VIS_MIN);
+    }
+
+    // Returns the interior angle, or null when any of the 3 joints is not clearly visible.
+    function safeInterior(a, b, c) {
+      if (!visible(a) || !visible(b) || !visible(c)) return null;
+      return interiorAngle(a, b, c);
+    }
+
+    function avgVisibility(lm, idxs) {
+      let sum = 0;
+      for (const i of idxs) sum += (lm[i] && lm[i].visibility !== undefined) ? lm[i].visibility : 0;
+      return sum / idxs.length;
+    }
+
+    function setAngle(name, value) {
+      window.liveAngles[name] = Math.max(0, Math.min(180, value));
+      angleTs[name] = Date.now();
+    }
+
+    function refreshAngleValidity() {
+      const now = Date.now();
+      let any = false;
+      for (const k of Object.keys(angleTs)) {
+        const ok = angleTs[k] > 0 && now - angleTs[k] <= ANGLE_STALE_MS;
+        window.anglesValid[k] = ok;
+        if (ok) any = true;
+      }
+      window.trackingValid = window.isPersonDetected && any;
+    }
+
+    // ---------------------------------------------------------------------
+    // Exponential moving average over x, y and visibility of all 33 landmarks
+    // ---------------------------------------------------------------------
+    function smoothLandmarks(raw) {
+      if (!smoothed || smoothed.length !== raw.length) {
+        smoothed = raw.map(p => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility === undefined ? 1 : p.visibility }));
+        return smoothed;
+      }
+      for (let i = 0; i < raw.length; i++) {
+        const p = raw[i];
+        const s = smoothed[i];
+        const vis = p.visibility === undefined ? 1 : p.visibility;
+        s.x = EMA_ALPHA * p.x + (1 - EMA_ALPHA) * s.x;
+        s.y = EMA_ALPHA * p.y + (1 - EMA_ALPHA) * s.y;
+        s.z = p.z;
+        s.visibility = EMA_ALPHA * vis + (1 - EMA_ALPHA) * s.visibility;
+      }
+      return smoothed;
+    }
+
+    // ---------------------------------------------------------------------
+    // Joint angles in the app's standard convention
+    //   knee     0 = straight leg,  90 = 90 deg flexion
+    //   elbow    0 = straight arm, ~140 = deep flexion
+    //   shoulder 0 = arm beside the body, 60 / 120 = raised
+    //   spine    175-180 = upright, 110-155 = forward hinge
+    //   neck     0 = neutral, 15-45 = lateral tilt
+    // ---------------------------------------------------------------------
+    function chooseSide(lm) {
+      const leftVis = avgVisibility(lm, LEFT_IDX);
+      const rightVis = avgVisibility(lm, RIGHT_IDX);
+      if (window.activeSide === 'left') {
+        if (rightVis > leftVis + SIDE_SWITCH_MARGIN) window.activeSide = 'right';
+      } else if (leftVis > rightVis + SIDE_SWITCH_MARGIN) {
+        window.activeSide = 'left';
+      }
+      return window.activeSide === 'left';
+    }
+
+    function updateAngles(lm) {
+      const useLeft = chooseSide(lm);
+      const sh = useLeft ? lm[11] : lm[12];
+      const el = useLeft ? lm[13] : lm[14];
+      const wr = useLeft ? lm[15] : lm[16];
+      const hp = useLeft ? lm[23] : lm[24];
+      const kn = useLeft ? lm[25] : lm[26];
+      const an = useLeft ? lm[27] : lm[28];
+
+      // Knee flexion = 180 - interior(hip, knee, ankle)
+      const kneeInt = safeInterior(hp, kn, an);
+      if (kneeInt !== null) setAngle('knee', 180 - kneeInt);
+
+      // Shoulder abduction = angle between trunk (shoulder->hip) and arm (shoulder->elbow): 0 with the arm down.
+      const shoulder = safeInterior(hp, sh, el);
+      if (shoulder !== null) setAngle('shoulder', shoulder);
+
+      // Elbow flexion = 180 - interior(shoulder, elbow, wrist)
+      const elbowInt = safeInterior(sh, el, wr);
+      if (elbowInt !== null) setAngle('elbow', 180 - elbowInt);
+
+      // Spine / trunk hinge = interior(shoulder, hip, knee): 180 upright
+      const spine = safeInterior(sh, hp, kn);
+      if (spine !== null) setAngle('spine', spine);
+
+      // Neck lateral tilt: angle between (shoulder midpoint -> nose) and the vertical axis.
+      const nose = lm[0], lS = lm[11], rS = lm[12];
+      if (visible(nose) && visible(lS) && visible(rS)) {
+        const midX = (lS.x + rS.x) / 2;
+        const midY = (lS.y + rS.y) / 2;
+        const dx = (nose.x - midX) * frameW;
+        const dyUp = (midY - nose.y) * frameH;      // positive when the nose is above the shoulders
+        let tilt = Math.abs(Math.atan2(dx, dyUp) * 180.0 / Math.PI);
+        if (tilt > 90) tilt = 90;
+        setAngle('neck', tilt);
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Framing + lighting status
+    // ---------------------------------------------------------------------
+    const lumaCanvas = document.createElement('canvas');
+    lumaCanvas.width = 32;
+    lumaCanvas.height = 24;
+    const lumaCtx = lumaCanvas.getContext('2d', { willReadFrequently: true });
+    let lastLumaTs = 0;
+    let brightness = 128;
+    let brightnessSamples = 0;
+
+    function sampleBrightness(image) {
+      const now = performance.now();
+      if (now - lastLumaTs < 500) return brightness;
+      lastLumaTs = now;
+      try {
+        lumaCtx.drawImage(image, 0, 0, 32, 24);
+        const data = lumaCtx.getImageData(0, 0, 32, 24).data;
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        }
+        brightness = sum / (data.length / 4);
+        brightnessSamples += 1;
+      } catch (e) { /* keep last value */ }
+      return brightness;
+    }
+
+    function isClipped(p, minVis) {
+      if (!p || (p.visibility !== undefined && p.visibility < minVis)) return false;
+      return p.x < 0.05 || p.x > 0.95 || p.y < 0.05 || p.y > 0.95;
+    }
+
+    // no_person wins when nobody is detected. low_light is only reported after real frames were sampled.
+    function computeFraming(lm, lum) {
+      if (!lm) return 'no_person';
+      if (brightnessSamples >= 2 && lum < 55) return 'low_light';
+      for (const i of [0, 11, 12, 13, 14, 23, 24]) {
+        if (isClipped(lm[i], 0.5)) return 'too_close';
+      }
+      for (const i of [27, 28]) {
+        if (isClipped(lm[i], 0.6)) return 'too_close';
+      }
+      return 'ok';
+    }
+
+    // ---------------------------------------------------------------------
+    // Hands: EMA smoothing of all 21 landmarks per hand (keyed by handedness)
+    // ---------------------------------------------------------------------
+    let handsInstance = null;
+    let handsSmoothed = {};
+    let handsMissing = {};
+
+    function onHandsResults(results) {
+      const lms = (results && results.multiHandLandmarks) || [];
+      const hd = (results && results.multiHandedness) || [];
+      const seen = {};
+      for (let i = 0; i < lms.length; i++) {
+        let key = (hd[i] && hd[i].label) ? hd[i].label : ('hand' + i);
+        if (seen[key]) key = key + i;
+        seen[key] = true;
+        const raw = lms[i];
+        let sm = handsSmoothed[key];
+        if (!sm || sm.length !== raw.length) {
+          handsSmoothed[key] = raw.map(p => ({ x: p.x, y: p.y, z: p.z }));
+        } else {
+          for (let j = 0; j < raw.length; j++) {
+            sm[j].x = HAND_EMA_ALPHA * raw[j].x + (1 - HAND_EMA_ALPHA) * sm[j].x;
+            sm[j].y = HAND_EMA_ALPHA * raw[j].y + (1 - HAND_EMA_ALPHA) * sm[j].y;
+            sm[j].z = raw[j].z;
+          }
+        }
+        handsMissing[key] = 0;
+      }
+      for (const k of Object.keys(handsSmoothed)) {
+        if (!seen[k]) {
+          handsMissing[k] = (handsMissing[k] || 0) + 1;
+          if (handsMissing[k] > 4) { delete handsSmoothed[k]; delete handsMissing[k]; }
+        }
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // High-precision clinical skeleton renderer (matches PosePainter's look).
+    // The context is already mirrored; text is un-mirrored locally.
+    // ---------------------------------------------------------------------
+    const C_CYAN = '#22D3EE';
+    const C_GREEN = '#34D399';
+    const C_ICE = '#E0F2FE';
+    const C_SLATE = '#0F172A';
+    const MAJOR_JOINTS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+
+    function vis(p, min) {
+      return !!p && (p.visibility === undefined || p.visibility >= (min === undefined ? 0.4 : min));
+    }
+
+    function drawJoint(ctx, x, y, r, ring) {
+      ctx.save();
+      ctx.shadowColor = ring;
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fillStyle = C_SLATE;
+      ctx.fill();
+      ctx.lineWidth = r > 4 ? 2.5 : 2;
+      ctx.strokeStyle = ring;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawBody(ctx, lm, w, h) {
+      const skipHandStubs = !!handsInstance;
+      const bones = [];
+      for (const c of POSE_CONNECTIONS) {
+        const a = c[0], b = c[1];
+        if (a < 11 || b < 11) continue;                       // face is drawn as a head ring
+        if (skipHandStubs && ((a >= 17 && a <= 22) || (b >= 17 && b <= 22))) continue;
+        if (vis(lm[a]) && vis(lm[b])) bones.push([a, b]);
+      }
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      // soft outer glow
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.20)';
+      ctx.lineWidth = 12;
+      for (const [a, b] of bones) {
+        ctx.beginPath(); ctx.moveTo(lm[a].x * w, lm[a].y * h); ctx.lineTo(lm[b].x * w, lm[b].y * h); ctx.stroke();
+      }
+      // crisp ice-blue bones
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.96)';
+      ctx.lineWidth = 5;
+      for (const [a, b] of bones) {
+        ctx.beginPath(); ctx.moveTo(lm[a].x * w, lm[a].y * h); ctx.lineTo(lm[b].x * w, lm[b].y * h); ctx.stroke();
+      }
+      ctx.restore();
+
+      // highlighted head ring
+      const nose = lm[0], lE = lm[7], rE = lm[8];
+      if (vis(nose)) {
+        let cx = nose.x * w, cy = nose.y * h, r = 26;
+        if (vis(lE) && vis(rE)) {
+          cx = (lE.x + rE.x) / 2 * w;
+          cy = (lE.y + rE.y) / 2 * h;
+          r = Math.max(20, Math.hypot((lE.x - rE.x) * w, (lE.y - rE.y) * h) * 0.75);
+        }
+        ctx.save();
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.25)'; ctx.lineWidth = 12; ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = C_GREEN; ctx.lineWidth = 3; ctx.stroke();
+        ctx.restore();
+        drawJoint(ctx, nose.x * w, nose.y * h, 3.5, C_GREEN);
+      }
+      // major joints: dark core + glowing ring
+      for (const i of MAJOR_JOINTS) {
+        const p = lm[i];
+        if (vis(p)) drawJoint(ctx, p.x * w, p.y * h, 5.5, C_CYAN);
+      }
+    }
+
+    function drawHands(ctx, w, h) {
+      const keys = Object.keys(handsSmoothed);
+      if (!keys.length || typeof HAND_CONNECTIONS === 'undefined') return;
+      const PALM = [0, 1, 5, 9, 13, 17];
+      const TIPS = [4, 8, 12, 16, 20];
+      for (const k of keys) {
+        if (handsMissing[k]) continue;                         // do not draw a stale hand
+        const hl = handsSmoothed[k];
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.22)';
+        ctx.lineWidth = 8;
+        for (const c of HAND_CONNECTIONS) {
+          ctx.beginPath(); ctx.moveTo(hl[c[0]].x * w, hl[c[0]].y * h); ctx.lineTo(hl[c[1]].x * w, hl[c[1]].y * h); ctx.stroke();
+        }
+        ctx.lineWidth = 3;
+        for (const c of HAND_CONNECTIONS) {
+          const palm = PALM.includes(c[0]) && PALM.includes(c[1]);
+          ctx.strokeStyle = palm ? C_GREEN : C_CYAN;
+          ctx.beginPath(); ctx.moveTo(hl[c[0]].x * w, hl[c[0]].y * h); ctx.lineTo(hl[c[1]].x * w, hl[c[1]].y * h); ctx.stroke();
+        }
+        ctx.restore();
+        for (let i = 0; i < hl.length; i++) {
+          drawJoint(ctx, hl[i].x * w, hl[i].y * h, 3, TIPS.includes(i) ? C_GREEN : C_CYAN);
+        }
+      }
+    }
+
+    function drawAngleOverlay(ctx, lm, w, h) {
+      const kind = window.activeExerciseKind || 'knee';
+      const L = window.activeSide === 'left';
+      const sh = L ? 11 : 12, el = L ? 13 : 14, wr = L ? 15 : 16, hp = L ? 23 : 24, kn = L ? 25 : 26, an = L ? 27 : 28;
+      const P = (i) => ({ x: lm[i].x * w, y: lm[i].y * h });
+      let V, refAng, tgtAng;
+      const ang = (from, to) => Math.atan2(to.y - from.y, to.x - from.x);
+      if (kind === 'knee') {
+        if (!vis(lm[hp]) || !vis(lm[kn]) || !vis(lm[an])) return;
+        V = P(kn); refAng = ang(P(hp), V); tgtAng = ang(V, P(an));        // extension of the thigh vs the shin
+      } else if (kind === 'elbow') {
+        if (!vis(lm[sh]) || !vis(lm[el]) || !vis(lm[wr])) return;
+        V = P(el); refAng = ang(P(sh), V); tgtAng = ang(V, P(wr));        // extension of the upper arm vs forearm
+      } else if (kind === 'shoulder') {
+        if (!vis(lm[sh]) || !vis(lm[el]) || !vis(lm[hp])) return;
+        V = P(sh); refAng = ang(V, P(hp)); tgtAng = ang(V, P(el));        // trunk line vs the raised arm
+      } else if (kind === 'spine') {
+        if (!vis(lm[sh]) || !vis(lm[hp]) || !vis(lm[kn])) return;
+        V = P(hp); refAng = ang(V, P(kn)); tgtAng = ang(V, P(sh));        // thigh line vs trunk (interior angle)
+      } else if (kind === 'neck') {
+        if (!vis(lm[0]) || !vis(lm[11]) || !vis(lm[12])) return;
+        V = { x: (lm[11].x + lm[12].x) / 2 * w, y: (lm[11].y + lm[12].y) / 2 * h };
+        refAng = -Math.PI / 2; tgtAng = ang(V, P(0));                      // vertical vs head
+      } else {
+        return;
+      }
+      const value = Number(window.liveAngles[kind]);
+      if (!isFinite(value)) return;
+
+      // reference line (dashed)
+      const refLen = 90;
+      ctx.save();
+      ctx.setLineDash([8, 6]);
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.beginPath(); ctx.moveTo(V.x, V.y); ctx.lineTo(V.x + Math.cos(refAng) * refLen, V.y + Math.sin(refAng) * refLen); ctx.stroke();
+      ctx.restore();
+
+      // translucent sector (shortest arc between the reference and the moving segment)
+      let d = tgtAng - refAng;
+      while (d > Math.PI) d -= 2 * Math.PI;
+      while (d < -Math.PI) d += 2 * Math.PI;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(V.x, V.y);
+      ctx.arc(V.x, V.y, 40, refAng, refAng + d, d < 0);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.28)';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.9)';
+      ctx.stroke();
+      ctx.restore();
+      drawJoint(ctx, V.x, V.y, 7, C_GREEN);
+
+      // un-mirrored pill badge right beside the joint
+      const text = Math.round(value) + '\u00B0';
+      ctx.save();
+      ctx.font = 'bold 15px Arial, sans-serif';
+      const pw = ctx.measureText(text).width + 20, ph = 26;
+      const sx = w - V.x;                       // joint x on screen (canvas is mirrored)
+      let off = 16;
+      if (sx + off + pw > w - 4) off = -16 - pw;
+      ctx.translate(V.x - off, V.y);
+      ctx.scale(-1, 1);                         // cancels the mirror: text reads normally
+      const r = 13;
+      ctx.beginPath();
+      ctx.moveTo(r, -ph / 2); ctx.lineTo(pw - r, -ph / 2); ctx.arcTo(pw, -ph / 2, pw, 0, r);
+      ctx.arcTo(pw, ph / 2, pw - r, ph / 2, r); ctx.lineTo(r, ph / 2); ctx.arcTo(0, ph / 2, 0, 0, r);
+      ctx.arcTo(0, -ph / 2, r, -ph / 2, r); ctx.closePath();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = C_CYAN;
+      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, pw / 2, 1);
+      ctx.restore();
+    }
+
+    // ---------------------------------------------------------------------
+    // Hands-free air gestures + head nod (all on raw coordinates, independent of mirroring)
+    // ---------------------------------------------------------------------
+    const GESTURE_COOLDOWN_MS = { toggle_start_pause: 3500, next_exercise: 2500, head_nod_yes: 2000 };
+    const lastFired = { toggle_start_pause: 0, next_exercise: 0, head_nod_yes: 0 };
+    let bothRaisedSince = 0;
+    let bothRaisedConsumed = false;
+    const waveHist = { 15: [], 16: [] };
+    const nodHist = [];
+
+    function resetGestureState() {
+      bothRaisedSince = 0;
+      bothRaisedConsumed = false;
+      waveHist[15].length = 0;
+      waveHist[16].length = 0;
+      nodHist.length = 0;
+    }
+
+    function fireGesture(name) {
+      const now = Date.now();
+      if (now - lastFired[name] < GESTURE_COOLDOWN_MS[name]) return;
+      lastFired[name] = now;
+      window.lastGesture = name;
+      window.lastGestureTs = now;
+    }
+
+    function detectGestures(lm) {
+      const now = Date.now();
+
+      // Expire an unread gesture after 3 s so it can never fire late.
+      if (window.lastGesture && now - window.lastGestureTs > 3000) window.lastGesture = '';
+
+      const nose = lm[0], lW = lm[15], rW = lm[16], lS = lm[11], rS = lm[12];
+
+      // --- both wrists above the nose, held for 1.5 s -> toggle start / pause (once until lowered) ---
+      const bothRaised = visible(nose) &&
+        lW && rW && lW.visibility > 0.5 && rW.visibility > 0.5 &&
+        lW.y < nose.y && rW.y < nose.y;
+      if (bothRaised) {
+        if (!bothRaisedSince) bothRaisedSince = now;
+        if (!bothRaisedConsumed && now - bothRaisedSince >= 1500) {
+          bothRaisedConsumed = true;
+          fireGesture('toggle_start_pause');
+        }
+      } else {
+        bothRaisedSince = 0;
+        bothRaisedConsumed = false;
+      }
+
+      // --- horizontal wave in the upper part of the frame -> next exercise ---
+      const shoulderY = (visible(lS) && visible(rS)) ? (lS.y + rS.y) / 2 : 0.45;
+      for (const idx of [15, 16]) {
+        const w = lm[idx];
+        const hist = waveHist[idx];
+        if (w && w.visibility > 0.5 && w.y < shoulderY - 0.03 && w.y < 0.45 && !bothRaised) {
+          hist.push({ t: now, x: w.x });
+          while (hist.length && now - hist[0].t > 900) hist.shift();
+          if (hist.length >= 5) {
+            let minX = 1, maxX = 0;
+            for (const h of hist) { if (h.x < minX) minX = h.x; if (h.x > maxX) maxX = h.x; }
+            if (maxX - minX >= 0.28) {
+              hist.length = 0;
+              fireGesture('next_exercise');
+            }
+          }
+        } else {
+          hist.length = 0;
+        }
+      }
+
+      // --- clear downward head nod (dip + return), measured relative to the shoulders ---
+      if (visible(nose) && visible(lS) && visible(rS)) {
+        const headHeight = (lS.y + rS.y) / 2 - nose.y;     // shrinks when the head dips
+        nodHist.push({ t: now, d: headHeight });
+        while (nodHist.length && now - nodHist[0].t > 1000) nodHist.shift();
+        if (nodHist.length >= 8) {
+          const q = Math.max(2, Math.floor(nodHist.length / 4));
+          let startAvg = 0, endAvg = 0, minD = 1;
+          for (let i = 0; i < q; i++) startAvg += nodHist[i].d;
+          for (let i = nodHist.length - q; i < nodHist.length; i++) endAvg += nodHist[i].d;
+          startAvg /= q;
+          endAvg /= q;
+          for (const h of nodHist) if (h.d < minD) minD = h.d;
+          const dip = startAvg - minD;
+          const returned = endAvg - minD;
+          if (dip >= 0.03 && returned >= 0.022 && Math.abs(endAvg - startAvg) <= 0.02) {
+            nodHist.length = 0;
+            fireGesture('head_nod_yes');
+          }
+        }
+      } else {
+        nodHist.length = 0;
+      }
+    }
+
+    // =====================================================================
+    // MediaPipe start / stop — page-owned webcam + single rAF loop
+    // =====================================================================
+    let poseInstance = null;
+    let mediaStream = null;
+    let rafId = 0;
+    let running = false;
+    let sending = false;          // true while pose.send() is in flight (prevents overlap)
+    let startToken = 0;           // invalidates stale async starts after stop / restart
+    let activeVideo = null;
+
+    function resetTrackingState() {
+      smoothed = null;
+      lostFrames = 0;
+      brightnessSamples = 0;
+      lastLumaTs = 0;
+      resetGestureState();
+      for (const k of Object.keys(angleTs)) angleTs[k] = 0;
+      window.lastGesture = '';
+      window.framingStatus = 'no_person';
+      window.isPersonDetected = false;
+      window.trackingValid = false;
+      refreshAngleValidity();
+    }
+
+    function teardown() {
+      running = false;
+      sending = false;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (mediaStream) {
+        try { mediaStream.getTracks().forEach(t => t.stop()); } catch (e) { /* ignore */ }
+        mediaStream = null;
+      }
+      if (activeVideo) {
+        try { activeVideo.pause(); activeVideo.srcObject = null; activeVideo.onloadedmetadata = null; } catch (e) { /* ignore */ }
+        activeVideo = null;
+      }
+      if (poseInstance) {
+        try { poseInstance.onResults(function () {}); poseInstance.close(); } catch (e) { /* ignore */ }
+        poseInstance = null;
+      }
+      if (handsInstance) {
+        try { handsInstance.onResults(function () {}); handsInstance.close(); } catch (e) { /* ignore */ }
+        handsInstance = null;
+      }
+      handsSmoothed = {};
+      handsMissing = {};
+      window.cameraReady = false;
+    }
+
+    function describeCameraError(e) {
+      const name = e && e.name ? e.name : '';
+      if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') return 'permission_denied';
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') return 'no_camera';
+      return 'camera_error: ' + (e && e.message ? e.message : String(e));
+    }
+
+    window.startMediaPipe = async function(videoElementId, canvasElementId) {
+      const token = ++startToken;
+      teardown();                         // never run two streams / loops at once
+      resetTrackingState();
+      window.cameraError = '';
+
+      const videoElement = document.getElementById(videoElementId);
+      const canvasElement = document.getElementById(canvasElementId);
+      if (!videoElement || !canvasElement) { window.cameraError = 'camera_error: view not found'; return false; }
+      if (typeof Pose === 'undefined') { window.cameraError = 'mediapipe_not_loaded'; return false; }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { window.cameraError = 'no_camera'; return false; }
+
+      let stream;
+      try {
+        // Portrait phones: ask for a portrait-friendly size so the frame is not stretched/cropped.
+        const portrait = window.innerHeight > window.innerWidth && window.innerWidth < 700;
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: portrait
+            ? { width: { ideal: 480 }, height: { ideal: 640 }, facingMode: 'user' }
+            : { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+          audio: false
+        });
+      } catch (e) {
+        if (token === startToken) window.cameraError = describeCameraError(e);
+        return false;
+      }
+      if (token !== startToken) {          // stopped / restarted while the permission prompt was open
+        stream.getTracks().forEach(t => t.stop());
+        return false;
+      }
+      mediaStream = stream;
+      activeVideo = videoElement;
+      videoElement.srcObject = stream;
+      videoElement.muted = true;
+      videoElement.setAttribute('playsinline', 'true');
+
+      // Wait for real dimensions before processing any frame.
+      try {
+        await new Promise((resolve, reject) => {
+          if (videoElement.readyState >= 1 && videoElement.videoWidth) { resolve(); return; }
+          const timer = setTimeout(() => reject(new Error('camera metadata timeout')), 8000);
+          videoElement.onloadedmetadata = () => { clearTimeout(timer); resolve(); };
+        });
+        await videoElement.play();
+      } catch (e) {
+        if (token === startToken) { window.cameraError = describeCameraError(e); teardown(); }
+        return false;
+      }
+      if (token !== startToken) return false;
+
+      canvasElement.width = videoElement.videoWidth || 640;
+      canvasElement.height = videoElement.videoHeight || 480;
+      frameW = canvasElement.width;
+      frameH = canvasElement.height;
+      const canvasCtx = canvasElement.getContext('2d');
+
+      const pose = new Pose({
+        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`
+      });
+      pose.setOptions({
+        modelComplexity: 1,
+        smoothLandmarks: true,
+        minDetectionConfidence: 0.65,
+        minTrackingConfidence: 0.65
+      });
+      poseInstance = pose;
+
+      // Hands (21 landmarks per hand) runs alongside Pose; failure to load it never blocks pose tracking.
+      if (typeof Hands !== 'undefined') {
+        try {
+          const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+          });
+          hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+          });
+          hands.onResults(onHandsResults);
+          handsInstance = hands;
+        } catch (e) { handsInstance = null; }
+      }
+
+      pose.onResults((results) => {
+        if (token !== startToken || !running) return;
+        const w = canvasElement.width;
+        const h = canvasElement.height;
+        const bright = sampleBrightness(results.image);
+
+        canvasCtx.save();
+        canvasCtx.clearRect(0, 0, w, h);
+        // TRUE MIRROR MODE: image + skeleton are flipped for display only. Landmark maths stays anatomical.
+        canvasCtx.translate(w, 0);
+        canvasCtx.scale(-1, 1);
+        canvasCtx.drawImage(results.image, 0, 0, w, h);
+
+        if (results.poseLandmarks) {
+          lostFrames = 0;
+          window.isPersonDetected = true;
+          // Smooth FIRST; drawing, angles, gestures and framing all read the smoothed buffer.
+          const lm = smoothLandmarks(results.poseLandmarks);
+          drawBody(canvasCtx, lm, w, h);
+          updateAngles(lm);
+          drawAngleOverlay(canvasCtx, lm, w, h);
+          window.framingStatus = computeFraming(lm, bright);
+          detectGestures(lm);
+        } else {
+          lostFrames += 1;
+          if (lostFrames > LOST_FRAMES_RESET) { smoothed = null; resetGestureState(); }
+          window.isPersonDetected = false;
+          window.framingStatus = computeFraming(null, bright);
+        }
+        drawHands(canvasCtx, w, h);          // all 21 landmarks per hand, smoothed
+        canvasCtx.restore();
+        refreshAngleValidity();
+      });
+
+      try {
+        if (typeof pose.initialize === 'function') await pose.initialize();
+      } catch (e) {
+        if (token === startToken) { window.cameraError = 'camera_error: ' + (e && e.message ? e.message : e); teardown(); }
+        return false;
+      }
+      if (handsInstance) {
+        try { if (typeof handsInstance.initialize === 'function') await handsInstance.initialize(); }
+        catch (e) { try { handsInstance.close(); } catch (e2) { /* ignore */ } handsInstance = null; }
+      }
+      if (token !== startToken) return false;
+
+      running = true;
+      window.cameraReady = true;
+      let lastVideoTime = -1;
+      const tick = () => {
+        if (!running || token !== startToken) return;
+        if (!canvasElement.isConnected) { teardown(); return; }   // Flutter view was disposed
+        rafId = requestAnimationFrame(tick);                      // exactly one pending frame callback
+        if (sending || videoElement.readyState < 2 || videoElement.currentTime === lastVideoTime) return;
+        lastVideoTime = videoElement.currentTime;
+        sending = true;
+        const frame = { image: videoElement };
+        // hands first so the freshest finger landmarks are ready when the pose result draws the frame
+        const handsStep = handsInstance ? handsInstance.send(frame).catch(() => { /* dropped hand frame */ }) : Promise.resolve();
+        handsStep
+          .then(() => pose.send(frame))
+          .catch(() => { /* a dropped frame is not fatal */ })
+          .then(() => { sending = false; });
+      };
+      rafId = requestAnimationFrame(tick);
+      return true;
+    };
+
+    window.stopMediaPipe = function() {
+      startToken += 1;                    // cancel any start still waiting on permission / metadata
+      teardown();
+      resetTrackingState();
+    };
+
+    // =====================================================================
+    // Two-way speech recognition bridge
+    //  * Preferred engine: Whisper (whisper-large-v3-turbo on Groq). The microphone is
+    //    recorded continuously, voice-activity detection finds the end of each sentence
+    //    (natural pauses are tolerated) and Whisper auto-detects Egyptian Arabic, Modern
+    //    Standard Arabic and English, including mixed sentences.
+    //  * Fallback engine: the browser's Web Speech API (only when no key is set, MediaRecorder
+    //    is unavailable, or Whisper keeps failing). It cannot auto-detect the language: the
+    //    language requested by Flutter (ar-EG / en-US) is used.
+    // =====================================================================
+    let recognition = null;
+    let recognitionLang = '';
+    let speechGen = 0;
+    const speechQueue = [];
+    let lastDelivered = '';
+    let lastDeliveredAt = 0;
+
+    function normSpeech(t) {
+      return String(t).toLowerCase().replace(/[\u064B-\u0652\u0640]/g, '').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+    }
+    function guessLang(text) {
+      const ar = (text.match(/[\u0600-\u06FF]/g) || []).length;
+      const la = (text.match(/[A-Za-z]/g) || []).length;
+      if (!ar && !la) return '';
+      return ar >= la ? 'ar' : 'en';
+    }
+
+    // Never overwrite an unread transcript: later phrases wait in a small queue until Flutter clears it.
+    // The same sentence is never delivered twice within 4 seconds.
+    function deliverTranscript(text) {
+      const n = normSpeech(text);
+      if (!n) return;
+      const now = Date.now();
+      if (n === lastDelivered && now - lastDeliveredAt < 4000) return;
+      lastDelivered = n;
+      lastDeliveredAt = now;
+      window.lastSpeechLang = guessLang(text);
+      if (!window.lastSpeechTranscript) {
+        window.lastSpeechTranscript = text;
+        window.lastSpeechTs = now;
+      } else if (speechQueue.length < 5) {
+        speechQueue.push(text);
+      }
+    }
+    setInterval(() => {
+      if (!window.lastSpeechTranscript && speechQueue.length) {
+        window.lastSpeechTranscript = speechQueue.shift();
+        window.lastSpeechTs = Date.now();
+      }
+    }, 100);
+
+    function mapSpeechError(code) {
+      if (code === 'not-allowed' || code === 'service-not-allowed') return 'permission_denied';
+      if (code === 'no-speech') return 'no_speech';
+      if (code === 'audio-capture') return 'no_microphone';
+      if (code === 'network') return 'network';
+      return code || 'error';
+    }
+
+    // ---------------------------------------------------------------- Whisper engine
+    const W = {
+      stream: null, ctx: null, analyser: null, buf: null, source: null,
+      cur: null,            // { rec, chunks, startedAt }
+      active: false, gen: 0, timer: null, last: 0,
+      noise: 0.01, speechMs: 0, silenceMs: 0, totalSpeechMs: 0, hadSpeech: false,
+      muteUntil: 0, dirty: false, fails: 0, mime: '', releaseTimer: null, inflight: 0
+    };
+    const WHISPER_URL = 'https://therapybuddy-ai.youssabyasser3.workers.dev/openai/v1/audio/transcriptions';
+    const WHISPER_MODEL = 'whisper-large-v3-turbo';
+    const END_SILENCE_MS = 1500;       // pause that ends a sentence
+    const END_SILENCE_LONG_MS = 2000;  // used after long (>6 s) questions
+    const MIN_SPEECH_MS = 110;         // low so short commands (ابدأ / وقف / start) are never dropped
+    const MAX_SEGMENT_MS = 28000;
+    const IDLE_RESTART_MS = 18000;     // bounds leading silence in a segment
+    const HALLUCINATIONS = ['thanks for watching', 'thank you for watching', 'subtitles by', 'amara org', 'اشتركوا في القناة', 'ترجمة نانسي قنقر', 'شكرا على المشاهدة', 'شكرا للمشاهدة', 'اشترك في القناة'];
+
+    function whisperSupported() {
+      return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder &&
+        (window.AudioContext || window.webkitAudioContext));
+    }
+    function pickMime() {
+      const c = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+      for (const m of c) { try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) { /* ignore */ } }
+      return '';
+    }
+
+    function startRecorder() {
+      if (!W.stream) return;
+      try {
+        const chunks = [];
+        const opts = W.mime ? { mimeType: W.mime } : undefined;
+        const rec = opts ? new MediaRecorder(W.stream, opts) : new MediaRecorder(W.stream);
+        rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+        rec.start(250);
+        W.cur = { rec, chunks, startedAt: performance.now() };
+      } catch (e) {
+        W.cur = null;
+        window.speechError = 'recorder_failed';
+      }
+    }
+    function discardRecorder() {
+      const c = W.cur; W.cur = null;
+      if (c) { try { c.rec.onstop = null; c.rec.ondataavailable = null; if (c.rec.state !== 'inactive') c.rec.stop(); } catch (e) { /* ignore */ } }
+    }
+    function resetSegmentState() {
+      W.hadSpeech = false; W.speechMs = 0; W.silenceMs = 0; W.totalSpeechMs = 0;
+      window.userSpeaking = false;
+    }
+
+    // Ends the current utterance: a new recorder starts immediately (nothing said during the
+    // upload is lost) and the finished recording is sent to Whisper.
+    function finishSegment() {
+      const c = W.cur;
+      const had = W.hadSpeech;
+      const gen = W.gen;
+      resetSegmentState();
+      W.cur = null;
+      startRecorder();
+      if (!c) return;
+      c.rec.onstop = () => {
+        if (!had || gen !== W.gen) return;
+        const blob = new Blob(c.chunks, { type: c.rec.mimeType || W.mime || 'audio/webm' });
+        whisperTranscribe(blob, gen);
+      };
+      try { if (c.rec.state !== 'inactive') c.rec.stop(); else c.rec.onstop(); } catch (e) { /* ignore */ }
+    }
+
+    function whisperTick(gen) {
+      if (gen !== W.gen || !W.active || !W.analyser) return;
+      const now = performance.now();
+      const dt = Math.min(200, now - (W.last || now));
+      W.last = now;
+      W.analyser.getFloatTimeDomainData(W.buf);
+      let sum = 0;
+      for (let i = 0; i < W.buf.length; i++) sum += W.buf[i] * W.buf[i];
+      const rms = Math.sqrt(sum / W.buf.length);
+
+      // The coach's own voice (and its tail) is never recorded as the user's speech.
+      if (window.ttsSpeaking || now < W.muteUntil) { W.dirty = true; return; }
+      if (W.dirty) { W.dirty = false; discardRecorder(); resetSegmentState(); startRecorder(); return; }
+      if (!W.cur) startRecorder();
+
+      const threshold = Math.max(0.010, W.noise * 2.2);
+      const loud = rms > threshold;
+      if (!loud && !W.hadSpeech) W.noise = W.noise * 0.97 + Math.min(rms, 0.05) * 0.03;
+
+      if (loud) {
+        W.speechMs += dt; W.totalSpeechMs += dt; W.silenceMs = 0;
+        if (W.speechMs >= MIN_SPEECH_MS && !W.hadSpeech) { W.hadSpeech = true; }
+        if (W.hadSpeech) window.userSpeaking = true;
+      } else if (W.hadSpeech) {
+        W.silenceMs += dt;
+        const need = W.totalSpeechMs > 6000 ? END_SILENCE_LONG_MS : END_SILENCE_MS;
+        if (W.silenceMs >= need) {
+          window.userSpeaking = false;
+          if (W.totalSpeechMs >= MIN_SPEECH_MS) { finishSegment(); } else { discardRecorder(); resetSegmentState(); startRecorder(); }
+          return;
+        }
+      } else {
+        W.speechMs = Math.max(0, W.speechMs - dt);
+      }
+      const age = W.cur ? now - W.cur.startedAt : 0;
+      if (W.hadSpeech && age > MAX_SEGMENT_MS) { finishSegment(); return; }
+      if (!W.hadSpeech && age > IDLE_RESTART_MS) { discardRecorder(); startRecorder(); }
+    }
+
+    async function whisperTranscribe(blob, gen) {
+      if (blob.size < 1200) return;
+      W.inflight++;
+      window.speechProcessing = true;
+      try {
+        const fd = new FormData();
+        const t = blob.type || '';
+        const ext = /mp4/.test(t) ? 'm4a' : (/ogg/.test(t) ? 'ogg' : 'webm');
+        fd.append('file', blob, 'speech.' + ext);
+        fd.append('model', WHISPER_MODEL);
+        fd.append('response_format', 'verbose_json');
+        fd.append('temperature', '0');
+        // Unified bilingual prompt, no forced language: Whisper auto-detects Egyptian Arabic / MSA / English / mixed.
+        fd.append('prompt', 'TherapyBuddy, تمرين, ركبة, كتف, كوع, رقبة, ظهر, ألم, ابدأ, وقف, عيد, نعم, لا, knee, shoulder, elbow, spine, neck, pain, start, pause, reset');
+        const ctrl = new AbortController();
+        const to = setTimeout(() => ctrl.abort(), 20000);
+        let res;
+        try {
+          res = await fetch(WHISPER_URL, { method: 'POST', body: fd, signal: ctrl.signal });
+        } finally { clearTimeout(to); }
+        if (gen !== W.gen) return;
+        if (!res.ok) {
+          W.fails++;
+          window.speechError = (res.status === 401 || res.status === 403) ? 'auth' : (res.status === 429 ? 'rate_limit' : 'network');
+          if (res.status === 401 || res.status === 403 || W.fails >= 3) fallbackToBrowser();
+          return;
+        }
+        const data = await res.json();
+        W.fails = 0;
+        let text = String((data && data.text) || '').trim();
+        const segs = (data && data.segments) || [];
+        if (segs.length && segs.every((sg) => (sg.no_speech_prob || 0) > 0.6)) text = '';
+        const n = normSpeech(text);
+        if (!n || HALLUCINATIONS.some((h) => n.indexOf(normSpeech(h)) !== -1)) return;
+        if (window.ttsSpeaking) return;
+        window.speechError = '';
+        deliverTranscript(text);
+      } catch (e) {
+        W.fails++;
+        window.speechError = (e && e.name === 'AbortError') ? 'timeout' : 'network';
+        if (W.fails >= 3) fallbackToBrowser();
+      } finally {
+        W.inflight = Math.max(0, W.inflight - 1);
+        if (!W.inflight) window.speechProcessing = false;
+      }
+    }
+
+    function fallbackToBrowser() {
+      window.useWhisperStt = false;
+      const lang = window.requestedSpeechLang || 'ar-EG';
+      stopWhisper(true);
+      window.speechError = 'whisper_unavailable';
+      if (window.shouldKeepListening) setTimeout(() => window.startSpeechRecognition(lang), 200);
+    }
+
+    function startWhisper() {
+      window.shouldKeepListening = true;
+      window.sttEngine = 'whisper';
+      window.speechSupported = true;
+      if (W.releaseTimer) { clearTimeout(W.releaseTimer); W.releaseTimer = null; }
+      if (W.active) return true;
+      const gen = ++W.gen;
+      W.active = true;
+      (async () => {
+        try {
+          if (!W.stream || !W.stream.active) {
+            W.stream = await navigator.mediaDevices.getUserMedia({
+              audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+            });
+          }
+          if (gen !== W.gen) return;
+          if (!W.ctx) {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            W.ctx = new AC();
+            W.source = W.ctx.createMediaStreamSource(W.stream);
+            W.analyser = W.ctx.createAnalyser();
+            W.analyser.fftSize = 1024;
+            W.buf = new Float32Array(W.analyser.fftSize);
+            W.source.connect(W.analyser);
+          }
+          if (W.ctx.state === 'suspended') { try { await W.ctx.resume(); } catch (e) { /* ignore */ } }
+          W.mime = pickMime();
+          resetSegmentState(); W.dirty = false; W.last = performance.now();
+          startRecorder();
+          if (W.timer) clearInterval(W.timer);
+          W.timer = setInterval(() => whisperTick(gen), 40);
+          window.isListening = true;
+          window.speechError = '';
+        } catch (e) {
+          W.active = false;
+          window.isListening = false;
+          const name = e && e.name ? e.name : '';
+          if (name === 'NotAllowedError' || name === 'SecurityError') {
+            window.speechError = 'permission_denied';
+            window.shouldKeepListening = false;
+          } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+            window.speechError = 'no_microphone';
+            window.shouldKeepListening = false;
+          } else {
+            window.speechError = 'microphone_error';
+          }
+        }
+      })();
+      return true;
+    }
+
+    // full=true releases the microphone immediately; otherwise it is kept for 20 s so quick
+    // stop/start cycles do not re-open the device.
+    function stopWhisper(full) {
+      W.gen += 1;
+      W.active = false;
+      if (W.timer) { clearInterval(W.timer); W.timer = null; }
+      discardRecorder();
+      resetSegmentState();
+      window.isListening = false;
+      window.speechProcessing = false;
+      const release = () => {
+        if (W.active) return;
+        try { if (W.source) W.source.disconnect(); } catch (e) { /* ignore */ }
+        try { if (W.ctx) W.ctx.close(); } catch (e) { /* ignore */ }
+        try { if (W.stream) W.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ }
+        W.stream = null; W.ctx = null; W.source = null; W.analyser = null; W.buf = null;
+      };
+      if (W.releaseTimer) clearTimeout(W.releaseTimer);
+      if (full) { release(); W.releaseTimer = null; } else { W.releaseTimer = setTimeout(release, 20000); }
+    }
+
+    // ---------------------------------------------------------------- browser engine
+    function tryStartRecognition(gen) {
+      if (gen !== speechGen || !recognition) return;
+      if (!window.shouldKeepListening || window.ttsSpeaking || window.isListening) return;
+      try { recognition.start(); } catch (e) { /* already started: ignore */ }
+    }
+
+    function startBrowserRecognition(langCode) {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      window.speechError = '';
+      window.sttEngine = 'browser';
+      if (!SR) {
+        window.speechSupported = false;
+        window.speechError = 'unsupported';
+        window.isListening = false;
+        return false;
+      }
+      const lang = (langCode === 'ar-EG') ? 'ar-EG' : 'en-US';
+      window.shouldKeepListening = true;
+      // Same language already running (or waiting to resume after TTS): keep the existing instance.
+      if (recognition && recognitionLang === lang) {
+        if (!window.isListening && !window.ttsSpeaking) tryStartRecognition(speechGen);
+        return true;
+      }
+      try {
+        if (recognition) {
+          speechGen += 1;                 // detach the old instance's handlers
+          try { recognition.onend = null; recognition.abort(); } catch (e) { /* ignore */ }
+          recognition = null;
+          window.isListening = false;
+        }
+        const gen = ++speechGen;
+        const rec = new SR();
+        recognitionLang = lang;
+        rec.lang = lang;
+        rec.continuous = true;
+        rec.interimResults = true;      // partial text is exposed for on-screen captions
+        rec.maxAlternatives = 3;
+
+        rec.onstart = () => { if (gen === speechGen) window.isListening = true; };
+        rec.onresult = (event) => {
+          if (gen !== speechGen) return;
+          let finalText = '';
+          let interim = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const r = event.results[i];
+            if (r.isFinal) finalText += r[0].transcript + ' '; else interim += r[0].transcript + ' ';
+          }
+          finalText = finalText.trim();
+          window.userSpeaking = !!(interim.trim() || finalText);
+          window.interimSpeechTranscript = finalText ? '' : interim.trim();
+          if (finalText && !window.ttsSpeaking) { window.userSpeaking = false; deliverTranscript(finalText); }
+        };
+        rec.onerror = (event) => {
+          if (gen !== speechGen) return;
+          window.speechError = mapSpeechError(event.error);
+          window.userSpeaking = false;
+          window.interimSpeechTranscript = '';
+          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            window.shouldKeepListening = false;          // permission denied: do not loop forever
+          }
+        };
+        rec.onend = () => {
+          if (gen !== speechGen) return;
+          window.isListening = false;
+          window.userSpeaking = false;
+          window.interimSpeechTranscript = '';
+          // Keep the mic open across many commands: restart quickly unless the coach is speaking.
+          if (window.shouldKeepListening && !window.ttsSpeaking) {
+            setTimeout(() => tryStartRecognition(gen), 120);
+          }
+        };
+
+        recognition = rec;
+        rec.start();
+        return true;
+      } catch (e) {
+        window.speechError = String(e && e.message ? e.message : e);
+        window.isListening = false;
+        recognition = null;
+        return false;
+      }
+    }
+
+    // ---------------------------------------------------------------- public API (unchanged names)
+    window.startSpeechRecognition = function(langCode) {
+      window.requestedSpeechLang = langCode || window.requestedSpeechLang || '';
+      if (window.useWhisperStt !== false && whisperSupported()) {
+        return startWhisper();
+      }
+      return startBrowserRecognition(langCode);
+    };
+
+    window.stopSpeechRecognition = function() {
+      window.shouldKeepListening = false;
+      if (window.sttEngine === 'whisper') stopWhisper(false);
+      try { if (recognition) recognition.stop(); } catch (e) { /* ignore */ }
+      window.isListening = false;
+      window.userSpeaking = false;
+      window.interimSpeechTranscript = '';
+    };
+
+    // The coach never hears its own voice: recognition is paused while the TTS speaks and
+    // resumed 250 ms after it finishes.
+    window.pauseSpeechForTts = function(speaking) {
+      window.ttsSpeaking = !!speaking;
+      if (window.sttEngine === 'whisper') {
+        if (speaking) { W.dirty = true; window.userSpeaking = false; return; }
+        W.muteUntil = performance.now() + 300;
+        return;
+      }
+      if (speaking) {
+        try { if (recognition) recognition.abort(); } catch (e) { /* ignore */ }
+        window.isListening = false;
+        return;
+      }
+      if (!window.shouldKeepListening) return;
+      const gen = speechGen;
+      setTimeout(() => {
+        if (!window.shouldKeepListening || window.ttsSpeaking) return;
+        if (!recognition) { window.startSpeechRecognition(recognitionLang || 'en-US'); return; }
+        tryStartRecognition(gen);
+      }, 250);
+    };
+  </script>
+</body>
+</html>

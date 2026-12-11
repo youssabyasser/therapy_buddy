@@ -1,0 +1,190 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------------------------------------------ helpers
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Firebase Auth does NOT verify e-mails at sign-up: this claim is only true after the user clicked the link
+    // (and the client forced an ID-token refresh, see VerifyEmailScreen).
+    function verified() {
+      return signedIn() && request.auth.token.email_verified == true;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    // Keep identical to kAdminEmail in app_core.dart.
+    function adminEmail() {
+      return 'youssabyasser3@gmail.com';
+    }
+
+    // Used ONLY by the registration (create) rule, where the e-mail cannot be verified yet.
+    function isAdminEmail() {
+      return signedIn() && request.auth.token.email != null && userEmail() == adminEmail();
+    }
+
+    // Everything else: the admin must also have a verified e-mail.
+    function isAdmin() {
+      return verified() && userEmail() == adminEmail();
+    }
+
+    function myUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function isTherapist() {
+      return verified()
+          && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && myUserDoc().data.role == 'therapist';
+    }
+
+    // Therapists and the admin (the admin always uses the doctor dashboard).
+    function isStaff() {
+      return isTherapist() || isAdmin();
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // SERVER-SIDE check of the therapist invite code typed at registration.
+    function inviteCodeOk(code) {
+      return code is string
+          && code.size() > 0
+          && exists(/databases/$(database)/documents/appConfig/therapistAccess)
+          && get(/databases/$(database)/documents/appConfig/therapistAccess).data.get('enabled', false) == true
+          && get(/databases/$(database)/documents/appConfig/therapistAccess).data.get('code', '') is string
+          && get(/databases/$(database)/documents/appConfig/therapistAccess).data.get('code', '') == code;
+    }
+
+    // ------------------------------------------------------------------ appConfig (invite code): admin only
+    match /appConfig/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------ therapistInvites/{normalizedEmail}
+    match /therapistInvites/{email} {
+      allow read, write: if isAdmin();
+      // A signed-in user may only check whether THEIR OWN e-mail was pre-approved (never list the collection).
+      allow get: if signedIn() && request.auth.token.email != null && email == userEmail();
+    }
+
+    // ------------------------------------------------------------------ users/{uid}
+    match /users/{uid} {
+
+      allow read: if verified() && (isOwner(uid) || isStaff());
+
+      // Registration happens BEFORE the e-mail is verified, so create must not require email_verified.
+      // The account stays unusable until verification: every other rule below requires verified().
+      allow create: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(
+               ['name', 'email', 'role', 'streakDays', 'lastSessionDate', 'badges', 'createdAt', 'inviteCode'])
+          && request.resource.data.email is string
+          && request.resource.data.email.lower() == userEmail()
+          && (
+            request.resource.data.role == 'patient'
+            || (
+              request.resource.data.role == 'therapist'
+              && (
+                isAdminEmail()
+                || exists(/databases/$(database)/documents/therapistInvites/$(userEmail()))
+                || inviteCodeOk(request.resource.data.get('inviteCode', ''))
+              )
+            )
+          );
+
+      allow update:
+        // Admin: anything, including role.
+        if isAdmin()
+
+        // Right after registration (e-mail still unverified) the owner may ONLY delete the one-time inviteCode.
+        || (
+          isOwner(uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['inviteCode'])
+          && !('inviteCode' in request.resource.data)
+        )
+
+        // Owner (verified): everything except role / email / therapist-written fields; inviteCode can only be removed.
+        || (
+          verified()
+          && isOwner(uid)
+          && !request.resource.data.diff(resource.data).affectedKeys()
+               .hasAny(['role', 'email', 'therapistNote', 'therapistNoteBy', 'therapistNoteAt'])
+          && (
+            !('inviteCode' in request.resource.data)
+            || request.resource.data.get('inviteCode', '') == resource.data.get('inviteCode', '')
+          )
+        )
+
+        // Therapist: only the prescription + note fields, and only on patient documents.
+        || (
+          isTherapist()
+          && resource.data.role == 'patient'
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['rehabPlan', 'rehabPlanUpdatedAt', 'therapistNote', 'therapistNoteBy', 'therapistNoteAt'])
+        );
+
+      allow delete: if isAdmin();
+
+      // AI clinical summaries: therapist or admin only (patients cannot read or write them).
+      match /clinicalNotes/{noteId} {
+        allow read, write: if isStaff();
+      }
+    }
+
+    // ------------------------------------------------------------------ sessions
+    match /sessions/{sessionId} {
+      allow read: if verified() && (resource.data.patientId == request.auth.uid || isStaff());
+      // Patients save their own sessions; only the admin may write sessions for someone else (Seed Demo History).
+      allow create: if verified()
+          && (request.resource.data.patientId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------ alerts (red-flag pain >= 8)
+    match /alerts/{alertId} {
+      allow read: if verified() && (resource.data.patientId == request.auth.uid || isStaff());
+      allow create: if verified()
+          && request.resource.data.patientId == request.auth.uid
+          && request.resource.data.isAcknowledged == false;
+      // Therapists / admin acknowledge alerts, changing nothing else.
+      allow update: if isStaff()
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['isAcknowledged', 'acknowledgedBy', 'acknowledgedAt']);
+      allow delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------ appointments (id = dateKey_HHMM)
+    match /appointments/{apptId} {
+      allow read: if verified() && (resource.data.patientId == request.auth.uid || isStaff());
+      // A booking must create its public "slot taken" marker in the same atomic write, and the slot must be free.
+      allow create: if verified()
+          && request.resource.data.patientId == request.auth.uid
+          && request.resource.data.confirmed == false
+          && !exists(/databases/$(database)/documents/slotsTaken/$(apptId))
+          && existsAfter(/databases/$(database)/documents/slotsTaken/$(apptId));
+      // Therapists / admin confirm; nothing else may change.
+      allow update: if isStaff()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['confirmed']);
+      // Patients cancel their own booking; staff may cancel any.
+      allow delete: if verified() && (resource.data.patientId == request.auth.uid || isStaff());
+    }
+
+    // ------------------------------------------------------------------ slotsTaken (minimal public "booked" markers)
+    match /slotsTaken/{slotId} {
+      allow read: if verified();
+      allow create: if verified()
+          && request.resource.data.patientId == request.auth.uid
+          && request.resource.data.keys().hasOnly(['patientId', 'date', 'dateKey', 'slot']);
+      allow update: if false;
+      allow delete: if verified() && (resource.data.patientId == request.auth.uid || isStaff());
+    }
+
+    // Everything else is denied by default.
+  }
+}
