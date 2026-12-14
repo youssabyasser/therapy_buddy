@@ -20,9 +20,9 @@
     // Shared state read by Flutter (lib/main.dart) through dart:js
     // =====================================================================
     window.isPersonDetected = false;
-    window.liveAngles = { knee: 0, shoulder: 0, elbow: 0, spine: 180, neck: 0 };
+    window.liveAngles = { knee: 0, shoulder: 0, elbow: 0, spine: 180, neck: 0, hand: 0 };
     // Per-joint validity: false when the joint was not clearly visible recently.
-    window.anglesValid = { knee: false, shoulder: false, elbow: false, spine: false, neck: false };
+    window.anglesValid = { knee: false, shoulder: false, elbow: false, spine: false, neck: false, hand: false };
     window.trackingValid = false;        // true while a person is tracked and at least one angle is fresh
     window.activeSide = 'left';          // anatomical side that is clearer to the camera
     window.framingStatus = 'no_person';  // 'ok' | 'too_close' | 'low_light' | 'no_person'
@@ -45,7 +45,7 @@
     window.interimSpeechTranscript = ''; // live partial text (browser engine only) for on-screen captions
     window.lastSpeechLang = '';          // 'ar' | 'en' guessed from the last delivered transcript
     window.requestedSpeechLang = '';
-    window.activeExerciseKind = 'knee';  // 'knee' | 'shoulder' | 'elbow' | 'spine' | 'neck' (set by Flutter)
+    window.activeExerciseKind = 'knee';  // 'knee' | 'shoulder' | 'elbow' | 'spine' | 'neck' | 'hand' (set by Flutter)
 
     // ---------------------------------------------------------------------
     // Tuning
@@ -62,7 +62,7 @@
     let smoothed = null;
     let lostFrames = 0;
     let frameW = 640, frameH = 480;    // actual canvas size, used to scale normalised coordinates
-    const angleTs = { knee: 0, shoulder: 0, elbow: 0, spine: 0, neck: 0 };
+    const angleTs = { knee: 0, shoulder: 0, elbow: 0, spine: 0, neck: 0, hand: 0 };
 
     // ---------------------------------------------------------------------
     // Angle maths — normalised x/y are scaled with the REAL canvas size so a
@@ -239,8 +239,53 @@
     let handsSmoothed = {};
     let handsMissing = {};
 
+    let lastHandTs = 0;               // last time a hand was detected (ms)
+
+    // True while a hand was detected within the last 500 ms.
+    function handFresh() {
+      return lastHandTs > 0 && Date.now() - lastHandTs <= ANGLE_STALE_MS;
+    }
+
+    // Interior angle (0..180 deg) at b between b->a and b->c, in 3D. MediaPipe's z uses roughly the same
+    // scale as x, so a curling finger is measured correctly even when it points toward the camera.
+    function interior3(a, b, c) {
+      const v1 = [(a.x - b.x) * frameW, (a.y - b.y) * frameH, (a.z - b.z) * frameW];
+      const v2 = [(c.x - b.x) * frameW, (c.y - b.y) * frameH, (c.z - b.z) * frameW];
+      const n1 = Math.hypot(v1[0], v1[1], v1[2]);
+      const n2 = Math.hypot(v2[0], v2[1], v2[2]);
+      if (n1 < 1e-6 || n2 < 1e-6) return null;
+      const cos = (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (n1 * n2);
+      return Math.acos(Math.max(-1, Math.min(1, cos))) * 180.0 / Math.PI;
+    }
+
+    // Hand flexion in the app's convention: 0 deg = fully open flat hand, 180 deg = full closed fist.
+    // For index / middle / ring / pinky: flexion(MCP) + flexion(PIP), averaged over the four fingers,
+    // from the smoothed 21 landmarks. Only runs for the 'hand' exercises.
+    function updateHandAngle() {
+      let best = null, bestSize = 0;
+      for (const k of Object.keys(handsSmoothed)) {
+        if (handsMissing[k]) continue;
+        const hl = handsSmoothed[k];
+        if (!hl || hl.length < 21) continue;
+        const size = Math.hypot((hl[0].x - hl[9].x) * frameW, (hl[0].y - hl[9].y) * frameH);   // closest hand wins
+        if (size > bestSize) { bestSize = size; best = hl; }
+      }
+      if (!best || bestSize < 8) return;           // no clear hand: the angle stays stale -> anglesValid.hand = false
+      const FINGERS = [[5, 6, 7], [9, 10, 11], [13, 14, 15], [17, 18, 19]];   // MCP, PIP, DIP
+      let sum = 0, n = 0;
+      for (const f of FINGERS) {
+        const mcpInt = interior3(best[0], best[f[0]], best[f[1]]);
+        const pipInt = interior3(best[f[0]], best[f[1]], best[f[2]]);
+        if (mcpInt === null || pipInt === null) continue;
+        sum += (180 - mcpInt) + (180 - pipInt);
+        n += 1;
+      }
+      if (n >= 3) setAngle('hand', sum / n);
+    }
+
     function onHandsResults(results) {
       const lms = (results && results.multiHandLandmarks) || [];
+      if (lms.length) lastHandTs = Date.now();
       const hd = (results && results.multiHandedness) || [];
       const seen = {};
       for (let i = 0; i < lms.length; i++) {
@@ -265,6 +310,10 @@
           handsMissing[k] = (handsMissing[k] || 0) + 1;
           if (handsMissing[k] > 4) { delete handsSmoothed[k]; delete handsMissing[k]; }
         }
+      }
+      if (window.activeExerciseKind === 'hand') {
+        updateHandAngle();
+        refreshAngleValidity();
       }
     }
 
@@ -720,8 +769,14 @@
         } else {
           lostFrames += 1;
           if (lostFrames > LOST_FRAMES_RESET) { smoothed = null; resetGestureState(); }
-          window.isPersonDetected = false;
-          window.framingStatus = computeFraming(null, bright);
+          if (window.activeExerciseKind === 'hand' && handFresh()) {
+            // Hand exercises: only the hand has to be in view, not the whole body.
+            window.isPersonDetected = true;
+            window.framingStatus = (brightnessSamples >= 2 && bright < 55) ? 'low_light' : 'ok';
+          } else {
+            window.isPersonDetected = false;
+            window.framingStatus = computeFraming(null, bright);
+          }
         }
         drawHands(canvasCtx, w, h);          // all 21 landmarks per hand, smoothed
         canvasCtx.restore();
@@ -751,8 +806,14 @@
         lastVideoTime = videoElement.currentTime;
         sending = true;
         const frame = { image: videoElement };
-        // hands first so the freshest finger landmarks are ready when the pose result draws the frame
-        const handsStep = handsInstance ? handsInstance.send(frame).catch(() => { /* dropped hand frame */ }) : Promise.resolve();
+        // MediaPipe Hands is the heaviest extra model: it only runs for the hand exercises so FPS stays high
+        // for knee / shoulder / elbow / spine / neck. Hands first so the freshest finger landmarks are ready
+        // when the pose result draws the frame.
+        const handMode = window.activeExerciseKind === 'hand';
+        if (!handMode && (handsSmoothed && Object.keys(handsSmoothed).length)) { handsSmoothed = {}; handsMissing = {}; }
+        const handsStep = (handMode && handsInstance)
+          ? handsInstance.send(frame).catch(() => { /* dropped hand frame */ })
+          : Promise.resolve();
         handsStep
           .then(() => pose.send(frame))
           .catch(() => { /* a dropped frame is not fatal */ })
@@ -837,11 +898,11 @@
     };
     const WHISPER_URL = 'https://therapybuddy-ai.youssabyasser3.workers.dev/openai/v1/audio/transcriptions';
     const WHISPER_MODEL = 'whisper-large-v3-turbo';
-    const END_SILENCE_MS = 1500;       // pause that ends a sentence
-    const END_SILENCE_LONG_MS = 2000;  // used after long (>6 s) questions
+    const END_SILENCE_MS = 1200;       // pause that ends a sentence (tolerates natural mid-sentence pauses while exercising)
+    const END_SILENCE_LONG_MS = 1500;  // used after long (>6 s) questions
     const MIN_SPEECH_MS = 110;         // low so short commands (ابدأ / وقف / start) are never dropped
     const MAX_SEGMENT_MS = 28000;
-    const IDLE_RESTART_MS = 18000;     // bounds leading silence in a segment
+    const IDLE_RESTART_MS = 4000;      // bounds leading silence in a segment
     const HALLUCINATIONS = ['thanks for watching', 'thank you for watching', 'subtitles by', 'amara org', 'اشتركوا في القناة', 'ترجمة نانسي قنقر', 'شكرا على المشاهدة', 'شكرا للمشاهدة', 'اشترك في القناة'];
 
     function whisperSupported() {
@@ -946,8 +1007,7 @@
         fd.append('model', WHISPER_MODEL);
         fd.append('response_format', 'verbose_json');
         fd.append('temperature', '0');
-        // Unified bilingual prompt, no forced language: Whisper auto-detects Egyptian Arabic / MSA / English / mixed.
-        fd.append('prompt', 'TherapyBuddy, تمرين, ركبة, كتف, كوع, رقبة, ظهر, ألم, ابدأ, وقف, عيد, نعم, لا, knee, shoulder, elbow, spine, neck, pain, start, pause, reset');
+        fd.append('language', 'en');   // hands-free Voice Coach is English-only: no auto-detect delay or mis-transcription
         const ctrl = new AbortController();
         const to = setTimeout(() => ctrl.abort(), 20000);
         let res;
@@ -968,7 +1028,6 @@
         if (segs.length && segs.every((sg) => (sg.no_speech_prob || 0) > 0.6)) text = '';
         const n = normSpeech(text);
         if (!n || HALLUCINATIONS.some((h) => n.indexOf(normSpeech(h)) !== -1)) return;
-        if (window.ttsSpeaking) return;
         window.speechError = '';
         deliverTranscript(text);
       } catch (e) {
@@ -983,7 +1042,7 @@
 
     function fallbackToBrowser() {
       window.useWhisperStt = false;
-      const lang = window.requestedSpeechLang || 'ar-EG';
+      const lang = window.requestedSpeechLang || 'en-US';
       stopWhisper(true);
       window.speechError = 'whisper_unavailable';
       if (window.shouldKeepListening) setTimeout(() => window.startSpeechRecognition(lang), 200);
@@ -1078,7 +1137,9 @@
         window.isListening = false;
         return false;
       }
-      const lang = (langCode === 'ar-EG') ? 'ar-EG' : 'en-US';
+      // Strictly the UI language (window.requestedSpeechLang): never alternate between Arabic and English.
+      const req = String(window.requestedSpeechLang || langCode || '');
+      const lang = /^ar/i.test(req) ? 'ar-EG' : 'en-US';
       window.shouldKeepListening = true;
       // Same language already running (or waiting to resume after TTS): keep the existing instance.
       if (recognition && recognitionLang === lang) {
@@ -1145,6 +1206,139 @@
       }
     }
 
+    // ---------------------------------------------------------------- manual Tap-to-Talk (Whisper)
+    // Explicit start / stop recording. No VAD, no silence auto-stop and no IDLE_RESTART_MS here,
+    // so the person's speech is never cut off: the audio is sent only when stopManualWhisperAndTranscribe() is called.
+    const MW = { stream: null, rec: null, chunks: [], langCode: 'ar', gen: 0, epoch: 0, inflight: 0 };
+
+    function releaseManualMic() {
+      try { if (MW.stream) MW.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ }
+      MW.stream = null;
+    }
+    function discardManualRecorder() {
+      const r = MW.rec; MW.rec = null; MW.chunks = [];
+      if (r) { try { r.onstop = null; r.ondataavailable = null; if (r.state !== 'inactive') r.stop(); } catch (e) { /* ignore */ } }
+    }
+
+    window.startManualWhisper = async function(langCode) {
+      const gen = ++MW.gen;
+      MW.langCode = String(langCode || 'ar');
+      discardManualRecorder();
+      releaseManualMic();
+      // The continuous engines must not share the microphone with a manual recording.
+      window.shouldKeepListening = false;
+      try { if (W.active) stopWhisper(false); } catch (e) { /* ignore */ }
+      window.speechError = '';
+      window.isListening = true;
+      window.userSpeaking = true;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        if (gen !== MW.gen) { stream.getTracks().forEach((t) => t.stop()); return; }  // stopped / cancelled meanwhile
+        MW.stream = stream;
+        const mime = pickMime();
+        const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        const chunks = [];
+        rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+        MW.chunks = chunks;
+        MW.rec = rec;
+        rec.start(250);
+        window.isListening = true;
+        window.userSpeaking = true;
+        console.log('[Whisper]', 'manual recording started, lang=' + MW.langCode, 'mime=' + (rec.mimeType || mime || 'default'));
+      } catch (e) {
+        window.isListening = false;
+        window.userSpeaking = false;
+        releaseManualMic();
+        const name = e && e.name ? e.name : '';
+        window.speechError = (name === 'NotAllowedError' || name === 'SecurityError') ? 'permission_denied'
+          : ((name === 'NotFoundError' || name === 'OverconstrainedError') ? 'no_microphone' : 'microphone_error');
+        console.log('[Whisper]', 'manual recording failed:', name || e);
+      }
+    };
+
+    window.stopManualWhisperAndTranscribe = function() {
+      const rec = MW.rec;
+      const chunks = MW.chunks;
+      const epoch = MW.epoch;
+      const lang = String(MW.langCode || '').toLowerCase().startsWith('ar') ? 'ar' : 'en';
+      MW.gen++;                       // also cancels a start that is still waiting for the microphone
+      MW.rec = null; MW.chunks = [];
+      window.isListening = false;
+      window.userSpeaking = false;
+      if (!rec) { releaseManualMic(); return; }
+      window.speechProcessing = true;
+      MW.inflight++;
+      rec.onstop = () => {
+        releaseManualMic();
+        const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+        manualWhisperTranscribe(blob, lang, epoch);
+      };
+      try {
+        if (rec.state !== 'inactive') { try { rec.requestData(); } catch (e) { /* ignore */ } rec.stop(); }
+        else rec.onstop();
+      } catch (e) {
+        MW.inflight = Math.max(0, MW.inflight - 1);
+        if (!MW.inflight && !W.inflight) window.speechProcessing = false;
+        releaseManualMic();
+      }
+    };
+
+    // Discards a manual recording or pending transcription without delivering anything.
+    window.cancelManualWhisper = function() {
+      MW.gen++; MW.epoch++;
+      discardManualRecorder();
+      releaseManualMic();
+      window.isListening = false;
+      window.userSpeaking = false;
+      if (!W.inflight) window.speechProcessing = false;
+    };
+
+    async function manualWhisperTranscribe(blob, lang, epoch) {
+      try {
+        console.log('[Whisper]', 'recorded ' + blob.size + ' bytes (' + (blob.type || 'unknown') + '), language=' + lang);
+        if (blob.size < 1200) { console.log('[Whisper]', 'recording too short, nothing sent'); return; }
+        const fd = new FormData();
+        const t = blob.type || '';
+        const ext = /mp4/.test(t) ? 'm4a' : (/ogg/.test(t) ? 'ogg' : 'webm');
+        fd.append('file', blob, 'speech.' + ext);
+        fd.append('model', WHISPER_MODEL);
+        fd.append('response_format', 'verbose_json');
+        fd.append('temperature', '0');
+        fd.append('language', lang);   // explicit mic language: 'ar' or 'en'
+        const ctrl = new AbortController();
+        const to = setTimeout(() => ctrl.abort(), 25000);
+        let res;
+        try {
+          res = await fetch(WHISPER_URL, { method: 'POST', body: fd, signal: ctrl.signal });
+        } finally { clearTimeout(to); }
+        console.log('[Whisper]', 'HTTP status', res.status);
+        if (epoch !== MW.epoch) return;   // cancelled while uploading
+        if (!res.ok) {
+          let body = '';
+          try { body = (await res.text()).slice(0, 300); } catch (e) { /* ignore */ }
+          console.log('[Whisper]', 'error response:', body);
+          window.speechError = (res.status === 401 || res.status === 403) ? 'auth' : (res.status === 429 ? 'rate_limit' : 'network');
+          return;
+        }
+        const data = await res.json();
+        const text = String((data && data.text) || '').trim();
+        console.log('[Whisper]', 'text:', text);
+        if (epoch !== MW.epoch) return;
+        const n = normSpeech(text);
+        if (!n || HALLUCINATIONS.some((h) => n.indexOf(normSpeech(h)) !== -1)) return;
+        window.speechError = '';
+        deliverTranscript(text);
+      } catch (e) {
+        console.log('[Whisper]', 'request failed:', e);
+        window.speechError = (e && e.name === 'AbortError') ? 'timeout' : 'network';
+      } finally {
+        MW.inflight = Math.max(0, MW.inflight - 1);
+        if (!MW.inflight && !W.inflight) window.speechProcessing = false;
+      }
+    }
+
     // ---------------------------------------------------------------- public API (unchanged names)
     window.startSpeechRecognition = function(langCode) {
       window.requestedSpeechLang = langCode || window.requestedSpeechLang || '';
@@ -1181,7 +1375,7 @@
       const gen = speechGen;
       setTimeout(() => {
         if (!window.shouldKeepListening || window.ttsSpeaking) return;
-        if (!recognition) { window.startSpeechRecognition(recognitionLang || 'en-US'); return; }
+        if (!recognition) { window.startSpeechRecognition(window.requestedSpeechLang || recognitionLang || 'en-US'); return; }
         tryStartRecognition(gen);
       }, 250);
     };

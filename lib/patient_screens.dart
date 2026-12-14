@@ -562,6 +562,35 @@ PoseFrame buildPose(ExerciseKind kind, double angle, Size size) {
       refDir: 90,
       limbDir: torsoDir,
     );
+  } else if (kind == ExerciseKind.hand) {
+    // Side view of one hand, fingers pointing right. angle = finger flexion (0 = flat open hand, larger =
+    // fingers curling toward the palm). The 'head' point is the palm centre (drawn as a ring).
+    final double a = clampD(angle, 0, 180);
+    final double midY = size.height * 0.46;
+    final Offset forearm = Offset(cx - 150 * s, midY + 6 * s);
+    final Offset wrist = Offset(cx - 90 * s, midY);
+    final Offset palm = wrist + Offset(40 * s, 0);
+    final Offset mcp = wrist + Offset(80 * s, 0);
+    final double d1 = a * 0.40;
+    final double d2 = a * 0.75;
+    final Offset pip = mcp + polar(d1, 46 * s);
+    final Offset dip = pip + polar(d2, 30 * s);
+    final Offset tip = dip + polar(a, 24 * s);
+    final Offset thumbBase = wrist + Offset(26 * s, -6 * s);
+    final Offset thumbTip = thumbBase + polar(-55 + a * 0.2, 44 * s);
+    return PoseFrame(
+      points: <String, Offset>{
+        'forearm': forearm, 'wrist': wrist, 'head': palm, 'mcp': mcp, 'pip': pip, 'dip': dip, 'tip': tip,
+        'thumbBase': thumbBase, 'thumbTip': thumbTip,
+      },
+      bones: const <List<String>>[
+        <String>['forearm', 'wrist'], <String>['wrist', 'mcp'], <String>['mcp', 'pip'], <String>['pip', 'dip'],
+        <String>['dip', 'tip'], <String>['wrist', 'thumbBase'], <String>['thumbBase', 'thumbTip'],
+      ],
+      joint: 'mcp',
+      refDir: 0,
+      limbDir: a,
+    );
   } else {
     // Front view (neck). angle = lateral cervical tilt (0 = head upright, positive = tilt toward the
     // person's right shoulder / screen right). Head pivots about the base of the neck.
@@ -904,7 +933,9 @@ class _CoachTabState extends State<CoachTab> {
   static const double returnFrac = 0.15; // back at rest → rep complete
   static const double minPeakFrac = 0.55; // smaller movements are not counted
   static const double smoothing = 0.25; // exponential smoothing of raw angles
-  static const int holdMs = 2000; // isometric hold required inside target ± tolerance
+  // Isometric hold = prescribed holdSeconds (default 2 s, 0 = none): see _holdSecs.
+  static const List<String> _countEn = <String>['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten'];
+  static const List<String> _countAr = <String>['واحد', 'اتنين', 'تلاتة', 'اربعة', 'خمسة', 'ستة', 'سبعة', 'تمانية', 'تسعة', 'عشرة'];
   static const int minRepMs = 1500; // reps faster than this are not optimal
 
   // Exercise / live tracking
@@ -966,6 +997,18 @@ class _CoachTabState extends State<CoachTab> {
   bool _repHeld = false;
   DateTime? _repStartAt;
 
+  // Dosage safety (hard ROM ceiling) + sets
+  bool _repUnsafe = false;
+  DateTime? _safetyFlashUntil;
+  int _setsDone = 0;
+
+  // Pain-to-angle mapping (painful arc) for the current set
+  final List<double> _painAngles = <double>[];
+  DateTime _lastPainMarkAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Healthy-side baseline recording (Limb Symmetry Index)
+  bool _baselineMode = false;
+
   // Camera framing + active side (from web/index.html)
   String _framing = 'ok';
   String _activeSide = '';
@@ -982,7 +1025,9 @@ class _CoachTabState extends State<CoachTab> {
   int _assistTicks = 0;
 
   // Two-way voice coach ("Talk to Coach")
-  bool _talking = false;
+  bool _talking = false; // true while the hands-free coach session is on (continuous listening)
+  // Hands-free Voice Coach is English-only: speech recognition stays locked to 'en' (en-US).
+  String _micLang = 'en';
   final List<Map<String, dynamic>> _coachHistory = <Map<String, dynamic>>[]; // short multi-turn memory for the voice coach
   String _lastHeardNorm = '';
   DateTime _lastHeardAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -998,7 +1043,7 @@ class _CoachTabState extends State<CoachTab> {
   DateTime _muteMicUntil = DateTime.fromMillisecondsSinceEpoch(0);
   int _ttsToken = 0;
   String? _pendingQuestion;
-  // 1.8 s speech accumulation buffer: long sentences arrive in chunks and are asked as ONE question.
+  // 0.75 s speech accumulation buffer: long sentences arrive in chunks and are asked as ONE question.
   String _speechBuffer = '';
   Timer? _speechDebounce;
   int _speechRearms = 0;
@@ -1035,8 +1080,43 @@ class _CoachTabState extends State<CoachTab> {
     }
   }
 
-  /// Reps per set for the current exercise (therapist-prescribed, default 10).
+  RehabRx? get _plan {
+    try {
+      return ProfileScope.read(context).rehabPlan[kExercises[_exIndex].id];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Prescribed isometric hold in seconds (0 = no hold required, default 2).
+  int get _holdSecs => clampI(_plan?.holdSeconds ?? kDefaultHoldSeconds, 0, 10);
+  int get _holdMsReq => _holdSecs * 1000;
+
+  /// Prescribed hard ROM ceiling (only meaningful above the target angle).
+  double? get _maxSafe {
+    final double? m = _plan?.maxSafeAngle;
+    return (m != null && m > _ex.target) ? m : null;
+  }
+
+  bool get _safetyBannerActive => _running && _safetyFlashUntil != null && DateTime.now().isBefore(_safetyFlashUntil!);
+
+  String _holdPhrase({required bool optimal}) {
+    final int n = _holdSecs;
+    final String en = n == 1 ? '1 second' : '$n seconds';
+    final String ar = n == 1 ? 'ثانية واحدة' : (n == 2 ? 'ثانيتين' : '$n ثوانٍ');
+    if (n == 2) {
+      return optimal
+          ? tx('Hold the position for the full 2 seconds to count this rep as optimal.')
+          : tx('Hold the position for the full 2 seconds.');
+    }
+    return optimal
+        ? trG('Hold the position for the full $en to count this rep as optimal.', 'ثبّت الوضع لمدة $ar كاملة ليُحتسب هذا التكرار مثالياً.')
+        : trG('Hold the position for the full $en.', 'ثبّت الوضع لمدة $ar كاملة.');
+  }
+
+  /// Reps per set for the current exercise (therapist-prescribed, default 10; 3 while recording the healthy side).
   int get _targetReps {
+    if (_baselineMode) return 3;
     int? r;
     try {
       r = ProfileScope.read(context).rehabPlan[kExercises[_exIndex].id]?.reps;
@@ -1213,8 +1293,7 @@ class _CoachTabState extends State<CoachTab> {
   /// The microphone is paused while speaking and always resumed afterwards.
   Future<void> _speak(String text, {bool interrupt = true}) async {
     if (!_voiceOn) return;
-    final int arLetters = RegExp(r'[\u0600-\u06FF]').allMatches(text).length;
-    final bool isArabicText = arLetters >= 3;
+    final bool isArabicText = RegExp(r'[\u0600-\u06FF]').hasMatch(text); // ANY Arabic character
     final String clean = text
         .replaceAll('°', isArabicText ? tx(' درجة') : tx(' degrees'))
         .replaceAll('—', ',')
@@ -1253,9 +1332,13 @@ class _CoachTabState extends State<CoachTab> {
           }
         }
         // No Arabic voice in flutter_tts (or it failed): speak through the browser's Web Speech API.
-        final bool spoke = await browserSpeak(clean, 'ar-EG');
-        if (!spoke) debugPrint('[TherapyBuddy] no Arabic speech voice available in this browser');
-        if (myToken == _ttsToken) pauseSpeechForTtsSafe(false);
+        try {
+          final bool spoke = await browserSpeak(clean, 'ar-EG');
+          if (!spoke) debugPrint('[TherapyBuddy] no Arabic speech voice available in this browser');
+        } finally {
+          // The microphone must never stay muted.
+          if (myToken == _ttsToken) pauseSpeechForTtsSafe(false);
+        }
         return;
       }
       await _tts.setLanguage('en-US');
@@ -1305,6 +1388,8 @@ class _CoachTabState extends State<CoachTab> {
     _repStartAt = null;
     _painAskedThisRep = false;
     _painCheckUntil = null;
+    _repUnsafe = false;
+    _safetyFlashUntil = null;
   }
 
   /// Converts the script's raw angle to this app's convention. web/index.html already
@@ -1343,6 +1428,7 @@ class _CoachTabState extends State<CoachTab> {
   }
 
   Future<void> _start() async {
+    unlockAudioPlayback(); // user gesture: lets the Arabic TTS audio fallback play later without autoplay blocking
     if (_reps >= _targetReps) {
       _resetSet(silent: true);
     }
@@ -1407,6 +1493,8 @@ class _CoachTabState extends State<CoachTab> {
       _goodReps = 0;
       _peaks.clear();
       _lastPeak = null;
+      _painAngles.clear();
+      _baselineMode = false;
       _resetTracking();
       if (!silent) {
         _say(tx('Set reset. Ready when you are.'));
@@ -1454,6 +1542,8 @@ class _CoachTabState extends State<CoachTab> {
   void _processAngle(ExerciseDef ex) {
     final double range = ex.target - ex.rest;
     final double frac = (_angle - ex.rest) / range;
+    // Healthy-side baseline recording needs neither a hold nor form coaching.
+    final int holdMsReq = _baselineMode ? 0 : _holdMsReq;
 
     if (!_repActive) {
       if (frac >= startFrac) {
@@ -1464,6 +1554,7 @@ class _CoachTabState extends State<CoachTab> {
         _holdCountSpoken = 0;
         _stallAnchorAt = null;
         _repHeld = false;
+        _repUnsafe = false;
         _repPeakAngle = _angle;
         _repPeakFrac = frac;
         _goodCued = false;
@@ -1480,8 +1571,19 @@ class _CoachTabState extends State<CoachTab> {
       _repPeakAngle = _angle;
     }
 
+    // ---- hard ROM ceiling prescribed by the therapist: stop cue + the rep is marked unsafe ----
+    final double? maxSafe = _baselineMode ? null : _maxSafe;
+    if (maxSafe != null && _angle >= maxSafe && !_repUnsafe) {
+      _repUnsafe = true;
+      _status = false;
+      _safetyFlashUntil = DateTime.now().add(const Duration(seconds: 4));
+      final int lim = maxSafe.round();
+      _say(trG('Stop! Do not exceed your safe limit of $lim°', 'توقف! لا تتجاوز الحد الآمن $lim درجة'));
+    }
+
     // ---- proactive pain check-in: stalling for > 8 s inside a rep after rep 3 ----
-    if (_repStartAt != null &&
+    if (!_baselineMode &&
+        _repStartAt != null &&
         !_painAskedThisRep &&
         _reps >= 3 &&
         DateTime.now().difference(_repStartAt!).inMilliseconds > 8000) {
@@ -1489,71 +1591,76 @@ class _CoachTabState extends State<CoachTab> {
       _askPainCheckIn();
     }
 
-    // ---- isometric hold: must stay inside target ± tolerance for the full 2 s ----
-    if ((_angle - ex.target).abs() <= ex.tolerance) {
-      _holdStart ??= DateTime.now();
-      if (!_repHeld && DateTime.now().difference(_holdStart!).inMilliseconds >= holdMs) {
-        _repHeld = true;
-        _speak(tx('Hold complete. Now return slowly.'), interrupt: false);
+    // ---- isometric hold: must stay inside target ± tolerance for the prescribed time (0 = no hold) ----
+    final bool inZone = (_angle - ex.target).abs() <= ex.tolerance;
+    if (inZone) {
+      if (holdMsReq == 0) {
+        _repHeld = true; // no isometric hold prescribed
+      } else {
+        _holdStart ??= DateTime.now();
+        if (!_repHeld && DateTime.now().difference(_holdStart!).inMilliseconds >= holdMsReq) {
+          _repHeld = true;
+          _speak(tx('Hold complete. Now return slowly.'), interrupt: false);
+        }
       }
     } else {
       _holdStart = null; // left the zone: the countdown restarts when the patient re-enters it
       _holdCountSpoken = 0;
     }
 
-    // ---- real-time cues while the rep is in progress ----
-    if (_angle > ex.target + ex.tolerance && !_warnedOver) {
-      _warnedOver = true;
-      _status = false;
-      _correction = ex.overCueL;
-      _say(ex.overCueL);
-    } else if ((_angle - ex.target).abs() <= ex.tolerance && !_goodCued && !_warnedOver) {
-      _goodCued = true;
-      _status = true;
-      _correction = null;
-      // Short, immediate cue so the "One... Two" countdown stays in sync with the 2 s hold. The detailed
-      // goodCueL is only shown now and is spoken when the rep completes (see below).
-      _say(ex.goodCueL, speak: false);
-      _speak(trG('Hold... One...', 'ثبّت... واحد...'));
-      _holdCountSpoken = 1; // "One..." is already part of the cue above
-    } else if (!_warnedUnder &&
-        !_goodCued &&
-        _repPeakFrac >= minPeakFrac &&
-        _repPeakAngle < ex.target - ex.tolerance &&
-        _repPeakAngle - _angle > 4) {
-      // Moving back toward rest without ever reaching the target zone.
-      _warnedUnder = true;
-      _status = false;
-      _correction = ex.underCueL;
-      _say(ex.underCueL);
-    }
-
-    // ---- spoken hold countdown: "One... Two" while inside target ± tolerance (queued after the cue above) ----
-    if (_holdStart != null && !_repHeld && (_angle - ex.target).abs() <= ex.tolerance) {
-      final int heldMs = DateTime.now().difference(_holdStart!).inMilliseconds;
-      if (_holdCountSpoken < 1) {
-        _holdCountSpoken = 1;
-        _speak(tx('One...'), interrupt: false);
-      } else if (_holdCountSpoken < 2 && heldMs >= holdMs ~/ 2) {
-        _holdCountSpoken = 2;
-        _speak(tx('Two...'), interrupt: false);
+    if (!_baselineMode) {
+      // ---- real-time cues while the rep is in progress ----
+      if (_angle > ex.target + ex.tolerance && !_warnedOver) {
+        _warnedOver = true;
+        _status = false;
+        _correction = ex.overCueL;
+        _say(ex.overCueL);
+      } else if (inZone && !_goodCued && !_warnedOver) {
+        _goodCued = true;
+        _status = _repUnsafe ? false : true;
+        _correction = null;
+        // The detailed goodCueL is shown now and spoken when the rep completes (see below).
+        _say(ex.goodCueL, speak: false);
+        if (holdMsReq > 0) {
+          _speak(trG('Hold... One...', 'ثبّت... واحد...'));
+          _holdCountSpoken = 1; // "One..." is already part of the cue above
+        }
+      } else if (!_warnedUnder &&
+          !_goodCued &&
+          _repPeakFrac >= minPeakFrac &&
+          _repPeakAngle < ex.target - ex.tolerance &&
+          _repPeakAngle - _angle > 4) {
+        // Moving back toward rest without ever reaching the target zone.
+        _warnedUnder = true;
+        _status = false;
+        _correction = ex.underCueL;
+        _say(ex.underCueL);
       }
-    }
 
-    // ---- mid-rep encouragement: 50-80 % of the range, stalled > 1.5 s, target zone not reached yet ----
-    final bool inTargetZone = (_angle - ex.target).abs() <= ex.tolerance;
-    if (!inTargetZone && frac >= 0.5 && frac < 0.8 && frac >= _repPeakFrac - 0.05) {
-      final DateTime t = DateTime.now();
-      if (_stallAnchorAt == null || (_angle - _stallAnchorAngle).abs() > 3) {
-        _stallAnchorAngle = _angle; // still moving: restart the stall timer
-        _stallAnchorAt = t;
-      } else if (t.difference(_stallAnchorAt!).inMilliseconds > 1500 && t.difference(_lastStallCueAt).inSeconds >= 8) {
-        _lastStallCueAt = t; // cooldown so the cue never spams
-        _stallAnchorAt = t;
-        _say(tx('Go a little further'));
+      // ---- spoken hold countdown "One... Two... ... N" while inside target ± tolerance ----
+      if (holdMsReq > 0 && _holdStart != null && !_repHeld && inZone) {
+        final int heldMs = DateTime.now().difference(_holdStart!).inMilliseconds;
+        final int want = clampI(heldMs ~/ 1000 + 1, 1, _holdSecs);
+        if (_holdCountSpoken < want) {
+          _holdCountSpoken = want;
+          _speak('${trG(_countEn[want - 1], _countAr[want - 1])}...', interrupt: false);
+        }
       }
-    } else {
-      _stallAnchorAt = null;
+
+      // ---- mid-rep encouragement: 50-80 % of the range, stalled > 1.5 s, target zone not reached yet ----
+      if (!inZone && frac >= 0.5 && frac < 0.8 && frac >= _repPeakFrac - 0.05) {
+        final DateTime t = DateTime.now();
+        if (_stallAnchorAt == null || (_angle - _stallAnchorAngle).abs() > 3) {
+          _stallAnchorAngle = _angle; // still moving: restart the stall timer
+          _stallAnchorAt = t;
+        } else if (t.difference(_stallAnchorAt!).inMilliseconds > 1500 && t.difference(_lastStallCueAt).inSeconds >= 8) {
+          _lastStallCueAt = t; // cooldown so the cue never spams
+          _stallAnchorAt = t;
+          _say(tx('Go a little further'));
+        }
+      } else {
+        _stallAnchorAt = null;
+      }
     }
 
     // ---- rep completes when the joint returns to the rest position ----
@@ -1561,8 +1668,10 @@ class _CoachTabState extends State<CoachTab> {
       _repActive = false;
       final int repMs = _repStartAt == null ? 1 << 30 : DateTime.now().difference(_repStartAt!).inMilliseconds;
       final bool held = _repHeld;
+      final bool unsafe = _repUnsafe;
       _holdStart = null;
       _repHeld = false;
+      _repUnsafe = false;
       _repStartAt = null;
       if (_repPeakFrac < minPeakFrac) {
         _say(tx('That movement was too small to count — move through at least half the range.'));
@@ -1570,8 +1679,8 @@ class _CoachTabState extends State<CoachTab> {
       }
       final bool reachedZone = (_repPeakAngle - ex.target).abs() <= ex.tolerance;
       final bool tooFast = repMs < minRepMs;
-      // Optimal = right range + held for the full 2 s + controlled tempo (>= 1.5 s).
-      final bool good = reachedZone && held && !tooFast;
+      // Optimal = right range + held for the prescribed time + controlled tempo (>= 1.5 s) + below the safe limit.
+      final bool good = reachedZone && held && !tooFast && !unsafe;
       _reps += 1;
       if (good) {
         _goodReps += 1;
@@ -1579,14 +1688,26 @@ class _CoachTabState extends State<CoachTab> {
       _peaks.add(_repPeakAngle);
       _lastPeak = _repPeakAngle;
       _status = good;
-      if (tooFast) {
+      if (_baselineMode) {
+        _status = true;
+        if (_reps >= _targetReps) {
+          _finishBaseline();
+        } else {
+          _speak(txf('Rep {0}', <Object?>[_reps]), interrupt: false);
+        }
+        return;
+      }
+      if (unsafe) {
+        _status = false;
+        _correction = trG('Rep marked unsafe — stay below your safe limit.', 'تم تعليم هذا التكرار كغير آمن — ابقَ أقل من الحد الآمن.');
+      } else if (tooFast) {
         _status = false;
         _correction = tx('Slow down — control the movement.');
         _say(tx('Slow down — control the movement.'));
       } else if (reachedZone && !held) {
         _status = false;
-        _correction = tx('Hold the position for the full 2 seconds.');
-        _say(tx('Hold the position for the full 2 seconds to count this rep as optimal.'));
+        _correction = _holdPhrase(optimal: false);
+        _say(_holdPhrase(optimal: true));
       } else if (good) {
         // Detailed encouragement now, after the hold, so it never delays the countdown.
         _say(ex.goodCueL);
@@ -1604,6 +1725,67 @@ class _CoachTabState extends State<CoachTab> {
       } else {
         // Spoken rep count, queued after any correction that is still playing.
         _speak(txf('Rep {0}', <Object?>[_reps]), interrupt: false);
+      }
+    }
+  }
+
+  // ------------------------------------------------ pain angle + healthy side baseline
+  /// Records the exact current joint angle as a pain angle for this set (button or voice "pain" / "ألم").
+  void _markPainAngle() {
+    if (!_running || _connecting || !_hasReading || _baselineMode) return;
+    final DateTime now = DateTime.now();
+    if (now.difference(_lastPainMarkAt).inMilliseconds < 1500) return; // never double-record one utterance
+    _lastPainMarkAt = now;
+    final int a = _angle.round();
+    setState(() {
+      _painAngles.add(a.toDouble());
+      if (_painAngles.length > 50) _painAngles.removeAt(0);
+      _say(trG('Pain angle $a° recorded', 'تم تسجيل زاوية الألم $a درجة'));
+    });
+  }
+
+  void _startBaseline() {
+    if (_running || _connecting || _saving) return;
+    _resetSet(silent: true);
+    setState(() {
+      _baselineMode = true;
+      _say(trG('Healthy-side baseline: do 3 slow reps with your HEALTHY side, as far as is comfortable.',
+          'خط أساس الجانب السليم: قم بـ 3 تكرارات بطيئة بالجانب السليم إلى أقصى مدى مريح.'));
+    });
+    _start();
+  }
+
+  /// Saves the average peak of the 3 healthy-side reps as users/{uid}.healthyBaselines.{exerciseId}.
+  Future<void> _finishBaseline() async {
+    final ExerciseDef ex = _ex;
+    final double avg = _peaks.isEmpty ? 0 : _peaks.fold<double>(0, (double a, double b) => a + b) / _peaks.length;
+    _startToken++;
+    _poseTimer?.cancel();
+    stopMediaPipeSafe();
+    _running = false;
+    _connecting = false;
+    _repActive = false;
+    _angle = ex.rest;
+    _baselineMode = false;
+    _reps = 0;
+    _goodReps = 0;
+    _peaks.clear();
+    _lastPeak = null;
+    _painAngles.clear();
+    if (avg <= 0) return;
+    final String uid = ProfileScope.read(context).uid;
+    try {
+      await Repo.saveHealthyBaseline(uid, ex.id, avg);
+      if (!mounted) return;
+      final int v = avg.round();
+      setState(() => _say(trG('Healthy-side baseline saved: $v°. Your symmetry (LSI) will now appear with each session.',
+          'تم حفظ خط أساس الجانب السليم: $v درجة. سيظهر مؤشر التماثل (LSI) مع كل جلسة.')));
+      showTbSnack(context, trG('Healthy-side baseline saved: $v°', 'تم حفظ خط أساس الجانب السليم: $v درجة'),
+          color: kGreen, icon: Icons.balance);
+    } catch (e) {
+      if (mounted) {
+        showTbSnack(context, txf('Could not save your session: {0}', <Object?>[friendlyError(e, where: 'baseline')]),
+            color: kRed, icon: Icons.cloud_off);
       }
     }
   }
@@ -1632,7 +1814,17 @@ class _CoachTabState extends State<CoachTab> {
         : (_goodReps >= 5
             ? tx('Solid effort — aim for steadier two-second holds next set.')
             : tx('Keep going — slow, controlled reps with a two-second hold will build your range.'));
-    _say(txf('Set complete, {0}! {1} of {2} reps were good. ' 'Your average peak angle was {3}°, {4}. {5} ' 'Rest timer started — rate your pain below, then save your session.', <Object?>[first, _goodReps, _targetReps, avgPeak.round(), closeness, advice]));
+    final RehabRx? rx = _plan;
+    _setsDone += 1;
+    String setsNote = '';
+    if (rx?.sets != null) {
+      final int total = rx!.sets!;
+      setsNote = _setsDone >= total
+          ? ' ${trG('All $total prescribed sets are done — save your session.', 'أنهيت كل المجموعات الموصوفة ($total) — احفظ جلستك.')}'
+          : ' ${trG('Set $_setsDone of $total done.', 'تمت المجموعة $_setsDone من $total.')}';
+    }
+    if (rx?.restSeconds != null) _restTotal = rx!.restSeconds!;
+    _say('${txf('Set complete, {0}! {1} of {2} reps were good. ' 'Your average peak angle was {3}°, {4}. {5} ' 'Rest timer started — rate your pain below, then save your session.', <Object?>[first, _goodReps, _targetReps, avgPeak.round(), closeness, advice])}$setsNote');
     _restLeft = _restTotal;
     _startRestInternal();
   }
@@ -1654,6 +1846,9 @@ class _CoachTabState extends State<CoachTab> {
       _goodReps = 0;
       _peaks.clear();
       _lastPeak = null;
+      _painAngles.clear();
+      _baselineMode = false;
+      _setsDone = 0;
       _resetTracking();
       final ExerciseDef ex = _rx(kExercises[index]);
       _say(txf('{0} selected. Target {1}°. {2}', <Object?>[ex.nameL, ex.target.round(), ex.setupCueL]));
@@ -1736,28 +1931,23 @@ class _CoachTabState extends State<CoachTab> {
     }
 
     // Never listen while another tab is showing (the coach tab stays mounted inside the IndexedStack).
-    final bool wantListen = widget.isActive && (_painAdaptActive || _talking || _painCheckActive) && speechAvailable;
+    // Hands-free Voice Coach: while the coach session is on (or a pain check / pain-adapt prompt is open)
+    // the continuous recogniser stays open. Speech recognition is always English (en-US).
+    final bool wantListen = widget.isActive && (_talking || _painAdaptActive || _painCheckActive) && speechAvailable;
     if (wantListen) {
       _assistTicks++;
-      // Whisper auto-detects Arabic + English, so the language passed here only matters for the browser engine.
-      final bool browserEngine = speechEngine() == 'browser';
       if (!_adaptListening) {
         _adaptListening = true;
         _adaptArabic = kArabic;
         _assistTicks = 0;
-        startSpeechSafe(_adaptArabic ? 'ar-EG' : 'en-US');
-      } else if (browserEngine && _assistTicks % 20 == 0 && speechActivity().isEmpty) {
-        // Browser recogniser understands one language at a time: alternate ar-EG / en-US every ~6 s
-        // (only while the user is silent) so Arabic keywords work even when the UI is set to EN.
-        _adaptArabic = !_adaptArabic;
-        final String lang = _adaptArabic ? 'ar-EG' : 'en-US';
-        stopSpeechSafe();
-        Future<void>.delayed(const Duration(milliseconds: 350), () {
-          if (mounted && _adaptListening) startSpeechSafe(lang);
-        });
+        startSpeechSafe('en-US');
+      } else if (_adaptArabic != kArabic) {
+        // The UI language was switched while listening: re-sync the recogniser (still English).
+        _adaptArabic = kArabic;
+        startSpeechSafe('en-US');
       } else if (_assistTicks % 8 == 0 && !jsIsListening()) {
         // One-shot recognisers stop after a phrase: keep the microphone open.
-        startSpeechSafe(_adaptArabic ? 'ar-EG' : 'en-US');
+        startSpeechSafe('en-US');
       }
       final String act = speechActivity();
       final String interim = speechInterim();
@@ -1795,8 +1985,6 @@ class _CoachTabState extends State<CoachTab> {
   // ---------------------------------------------- two-way voice coach
   bool get _painCheckActive => _painCheckUntil != null && DateTime.now().isBefore(_painCheckUntil!);
 
-  String get _speechLang => kArabic ? 'ar-EG' : 'en-US';
-
   void _clearSpeechBuffer() {
     _speechDebounce?.cancel();
     _speechRearms = 0;
@@ -1826,8 +2014,8 @@ class _CoachTabState extends State<CoachTab> {
     return false;
   }
 
-  /// Appends a recognised chunk to the buffer and (re)starts the 1.8 s silence timer.
-  /// Only after 1.8 s without new speech is the COMPLETE sentence sent to the coach.
+  /// Appends a recognised chunk to the buffer and (re)starts the 0.75 s silence timer.
+  /// Only after 0.75 s without new speech is the COMPLETE sentence sent to the coach.
   void _bufferSpeech(String chunk) {
     final String clean = sanitizeInput(chunk, maxLen: kMaxChatLen);
     if (clean.isEmpty) return;
@@ -1839,7 +2027,7 @@ class _CoachTabState extends State<CoachTab> {
     _armSpeechDebounce();
   }
 
-  void _armSpeechDebounce([int ms = 1800]) {
+  void _armSpeechDebounce([int ms = 750]) {
     _speechDebounce?.cancel();
     _speechDebounce = Timer(Duration(milliseconds: ms), () {
       if (!mounted) return;
@@ -1856,26 +2044,43 @@ class _CoachTabState extends State<CoachTab> {
     });
   }
 
+  /// Hands-free Voice Coach: ONE tap turns the continuous English conversation on, the next tap turns it off.
+  /// While it is on, the Whisper VAD engine hears each finished sentence and _assistPoll hands it to
+  /// _onSpeech -> _askCoach with no further taps; the mic is paused while the coach speaks and resumes afterwards.
   void _toggleTalk() {
+    unlockAudioPlayback(); // user gesture: pre-unlock audio playback for the TTS fallback
     if (!speechAvailable) {
       showTbSnack(context, tx('Speech recognition is not available in this browser — use Chrome or Edge.'),
           color: kRed, icon: Icons.mic_off);
       return;
     }
-    setState(() {
-      _talking = !_talking;
-      if (_talking) {
+    if (!_talking) {
+      // Turn ON: silence the coach, clear any half-heard sentence and start continuous English listening.
+      _stopSpeaking();
+      _clearSpeechBuffer();
+      _micLang = 'en';
+      setState(() {
+        _talking = true;
         _heard = '';
         _lastVoiceErr = '';
-        _stopSpeakingSilently();
-        _say(trG("I'm listening. Say start, pause, reset, pain 5 — or ask me anything about your exercise.",
-            'أنا أسمعك. قل ابدأ أو وقف أو عيد أو الألم 5، أو اسألني أي سؤال عن تمرينك.'));
-      }
-    });
-    if (!_talking) {
-      _clearSpeechBuffer();
+        _voiceActivity = '';
+        _voiceInterim = '';
+      });
+      _adaptListening = true;
+      _adaptArabic = kArabic;
+      _assistTicks = 0;
+      startSpeechSafe('en-US');
+    } else {
+      // Turn OFF: release the microphone and silence the coach.
+      setState(() {
+        _talking = false;
+        _voiceActivity = '';
+        _voiceInterim = '';
+      });
       _adaptListening = false;
       stopSpeechSafe();
+      _stopSpeaking();
+      _clearSpeechBuffer();
     }
   }
 
@@ -1959,7 +2164,7 @@ class _CoachTabState extends State<CoachTab> {
   }
 
   void _onSpeech(String t) {
-    if (DateTime.now().isBefore(_muteMicUntil) || _looksLikeEcho(t)) return;
+    if (_looksLikeEcho(t)) return;
     final String q = t.toLowerCase().trim();
     final int words = q.split(RegExp(r'\s+')).length;
     // Never act on the same sentence twice within 4 seconds.
@@ -1972,6 +2177,12 @@ class _CoachTabState extends State<CoachTab> {
 
     // Short control / safety commands cancel any pending sentence and run immediately.
     if (_isImmediateCommand(t)) _clearSpeechBuffer();
+
+    // "pain" / "hurts" / "ألم" / "وجع" during an active set: record the current angle (painful arc).
+    if (_running && _hasAny(q, <String>['pain', 'hurts', 'hurt'], <String>['ألم', 'الم', 'وجع'])) {
+      _markPainAngle();
+      if (_extractPain(t) == null && words <= 6) return;
+    }
 
     final int? rating = _extractPain(t);
     if (rating != null) {
@@ -2005,6 +2216,11 @@ class _CoachTabState extends State<CoachTab> {
         if (!_running && !_connecting && !_saving) _start();
         return;
       }
+    }
+    if (speechEngine() == 'whisper') {
+      // The Whisper VAD engine already returns complete utterances: no extra buffering delay.
+      _askCoach(t);
+      return;
     }
     _bufferSpeech(t);
   }
@@ -2043,11 +2259,6 @@ class _CoachTabState extends State<CoachTab> {
     }
     _asking = true;
     String? spokenOverride;
-    final bool arabicQ = RegExp(r'[\u0600-\u06FF]').hasMatch(question);
-    // Reply language: Arabic characters in the transcript, OR a short phrase while the UI is Arabic
-    // (short commands / follow-ups are often mis-transcribed or mixed with a few Latin words).
-    final bool shortPhrase = question.trim().split(RegExp(r'\s+')).length <= 6;
-    final bool replyArabic = arabicQ || (kArabic && shortPhrase);
     try {
       final ExerciseDef ex = _ex;
       final String form = _status == null
@@ -2060,10 +2271,8 @@ class _CoachTabState extends State<CoachTab> {
           (_coachHistory.isNotEmpty && question.trim().split(RegExp(r'\s+')).length <= 6);
       final String system = "You are TherapyBuddy's voice assistant. You can talk about ANY topic (science, technology, school, "
           'everyday questions, general knowledge) and you are also the live rehab voice coach for a patient who may be exercising right now. '
-          'Answer in the language the person just spoke: if they speak Egyptian Arabic reply in natural Egyptian Arabic (عامية مصرية), '
-          'if Modern Standard Arabic reply in Arabic, if English reply in English, and mix naturally if they mix. '
-          '${replyArabic ? 'The patient is using the Arabic interface: reply in natural Egyptian Arabic or Modern Standard Arabic, written in Arabic letters only (never Latin / Franco-Arabic letters). ' : ''}'
-          'Use at most 3 short, plain-spoken sentences (no markdown, no lists, no emojis) because your answer is read aloud. '
+          'Always reply in concise, plain-spoken English. '
+          'Use at most 3 short sentences (no markdown, no lists, no emojis) because your answer is read aloud. '
           'Use earlier turns of this conversation to understand follow-up questions. '
           'Never give medication advice or diagnoses and never change a prescribed plan; if the person reports severe or unusual symptoms, '
           'tell them to stop and contact their therapist. You cannot create images or videos.'
@@ -2071,9 +2280,7 @@ class _CoachTabState extends State<CoachTab> {
       String reply;
       if (emergencyReply(question) != null) {
         if (_running) _pause();
-        reply = replyArabic
-            ? tx('توقف عن التمرين الآن. إذا كان لديك ألم في الصدر أو صعوبة في التنفس فاتصل بالإسعاف، وإلا فتواصل مع معالجك اليوم.')
-            : tx('Please stop exercising now. If you have chest pain or trouble breathing call emergency services, otherwise contact your therapist today.');
+        reply = 'Please stop exercising now. If you have chest pain or trouble breathing call emergency services, otherwise contact your therapist today.';
       } else if (!geminiConfigured) {
         reply = _shortOffline(question);
       } else {
@@ -2110,10 +2317,8 @@ class _CoachTabState extends State<CoachTab> {
         } catch (e) {
           // Show the exact error (same as the chat tab); speak only a short generic line.
           final String why = friendlyError(e, where: 'coach AI');
-          reply = replyArabic ? '⚠️ فشل طلب المدرب الذكي: $why' : '⚠️ AI request failed: $why';
-          spokenOverride = replyArabic
-              ? tx('عذراً، لم أستطع الوصول إلى المدرب الذكي الآن. حاول مرة أخرى بعد قليل.')
-              : tx('Sorry, I could not reach the AI coach right now. Please try again in a moment.');
+          reply = '⚠️ AI request failed: $why';
+          spokenOverride = 'Sorry, I could not reach the AI coach right now. Please try again in a moment.';
         }
       }
       if (!mounted) return;
@@ -2207,6 +2412,11 @@ class _CoachTabState extends State<CoachTab> {
           icon: Icons.info_outline);
       return;
     }
+    if (_baselineMode) {
+      showTbSnack(context, trG('Finish or reset the healthy-side baseline first.', 'أنهِ أو أعد ضبط خط أساس الجانب السليم أولاً.'),
+          icon: Icons.info_outline);
+      return;
+    }
     final ExerciseDef ex = _ex;
     final int pain = _pain.round();
 
@@ -2227,6 +2437,7 @@ class _CoachTabState extends State<CoachTab> {
       symptoms: _symptoms.isEmpty ? <String>['None reported'] : _symptoms.toList(),
       time: DateTime.now(),
       difficulty: _difficulty,
+      painAngles: List<double>.from(_painAngles),
     );
 
     setState(() => _saving = true);
@@ -2238,6 +2449,7 @@ class _CoachTabState extends State<CoachTab> {
 
       _resetSet(silent: true);
       setState(() {
+        _setsDone = 0;
         _symptoms.clear();
         _pain = 3;
         _difficulty = kDiffJustRight;
@@ -2822,8 +3034,8 @@ class _CoachTabState extends State<CoachTab> {
       if (_repHeld) {
         holdLabel = tx('✓ Held — return slowly');
       } else if (_holdStart != null) {
-        final int msLeft = holdMs - DateTime.now().difference(_holdStart!).inMilliseconds;
-        final int secLeft = clampI((msLeft / 1000).ceil(), 1, 2);
+        final int msLeft = _holdMsReq - DateTime.now().difference(_holdStart!).inMilliseconds;
+        final int secLeft = clampI((msLeft / 1000).ceil(), 1, _holdSecs < 1 ? 1 : _holdSecs);
         holdLabel = txf('Hold: {0}s...', <Object?>[secLeft]);
       }
     }
@@ -3018,6 +3230,38 @@ class _CoachTabState extends State<CoachTab> {
                           ),
                         ),
                       ),
+                    if (_safetyBannerActive && _maxSafe != null)
+                      Positioned(
+                        top: 10,
+                        left: 12,
+                        right: 12,
+                        child: IgnorePointer(
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                              decoration: BoxDecoration(
+                                color: kRed.withAlpha(240),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: Colors.white, width: 2),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  const Icon(Icons.warning_amber_rounded, color: Colors.white, size: 22),
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                      trG('Stop! Do not exceed your safe limit of ${_maxSafe!.round()}°',
+                                          'توقف! لا تتجاوز الحد الآمن ${_maxSafe!.round()} درجة'),
+                                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 15),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     if (holdLabel != null)
                       Positioned(
                         left: 0,
@@ -3157,8 +3401,35 @@ class _CoachTabState extends State<CoachTab> {
                 icon: const Icon(Icons.restart_alt),
                 label: Text(tx('Reset Set')),
               ),
+              OutlinedButton.icon(
+                onPressed: (_running && !_connecting && _hasReading && !_baselineMode) ? _markPainAngle : null,
+                icon: const Icon(Icons.healing),
+                label: Text(trG('Mark Pain Angle', 'تسجيل زاوية الألم')),
+              ),
+              if (kUnilateralKinds.contains(ex.kind))
+                OutlinedButton.icon(
+                  onPressed: (_baselineMode && _running) || _connecting || _saving || (!_baselineMode && _running)
+                      ? null
+                      : _startBaseline,
+                  icon: const Icon(Icons.compare_arrows),
+                  label: Text(_baselineMode
+                      ? trG('Healthy side: $_reps / 3 reps', 'الجانب السليم: $_reps / 3 تكرارات')
+                      : trG('Record Healthy Side Baseline', 'تسجيل خط أساس الجانب السليم')),
+                ),
             ],
           ),
+          if (_painAngles.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(trG('Pain angles this set: ${painAnglesText(_painAngles)}', 'زوايا الألم في هذه المجموعة: ${painAnglesText(_painAngles)}'),
+                style: TextStyle(color: kRed, fontSize: 12.5, fontWeight: FontWeight.w700)),
+          ],
+          if (ProfileScope.of(context).healthyBaselines[ex.id] != null) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+                trG('Healthy-side baseline: ${ProfileScope.of(context).healthyBaselines[ex.id]!.round()}° (used for your Limb Symmetry Index)',
+                    'خط أساس الجانب السليم: ${ProfileScope.of(context).healthyBaselines[ex.id]!.round()} درجة (يُستخدم لمؤشر التماثل)'),
+                style: TextStyle(color: kMuted, fontSize: 12)),
+          ],
         ],
       ),
     );
@@ -3181,7 +3452,7 @@ class _CoachTabState extends State<CoachTab> {
             FilledButton.icon(
               onPressed: _toggleTalk,
               icon: Icon(_talking ? Icons.mic : Icons.mic_none),
-              label: Text(_talking ? tx('Listening… tap to stop') : tx('Talk to Coach')),
+              label: Text(_talking ? trG('Stop Coach', 'إيقاف المدرب') : tx('Talk to Coach')),
             ),
             FilledButton.icon(
               onPressed: () => setState(() {
@@ -3573,6 +3844,134 @@ class _CoachTabState extends State<CoachTab> {
 // PATIENT TAB 2 — PROGRESS DASHBOARD & APPOINTMENT BOOKING (live Firestore)
 // =============================================================================
 
+/// Green >= 90 %, amber 80-89 %, red < 80 % of the healthy side.
+Color lsiColor(double v) => v >= 90 ? kGreen : (v >= 80 ? kAmberText : kRed);
+
+/// "Knee Squat · Symmetry (LSI): 88% of healthy side"
+Widget lsiPill(String exerciseId, double v) =>
+    TagChip(text: '${exerciseById(exerciseId).nameL} · ${lsiText(v)}', color: lsiColor(v));
+
+/// Weekly Clinical Functional Check-in (PROMs): 5 quick questions, saved to users/{uid}/proms.
+class PromCard extends StatefulWidget {
+  const PromCard({super.key, required this.uid});
+
+  final String uid;
+
+  @override
+  State<PromCard> createState() => _PromCardState();
+}
+
+class _PromCardState extends State<PromCard> {
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _stream = Repo.promsStream(widget.uid);
+  String _joint = 'Knee';
+  List<int?> _answers = List<int?>.filled(5, null);
+  bool _saving = false;
+
+  PromDef get _def => kProms[_joint]!;
+
+  void _pickJoint(String j) => setState(() {
+        _joint = j;
+        _answers = List<int?>.filled(kProms[j]!.questions.length, null);
+      });
+
+  Future<void> _save() async {
+    if (_answers.any((int? a) => a == null)) {
+      showTbSnack(context, trG('Please answer all 5 questions.', 'يرجى الإجابة عن الأسئلة الخمسة كلها.'), icon: Icons.info_outline);
+      return;
+    }
+    final List<int> ans = _answers.map((int? a) => a!).toList();
+    final double score = promScore(ans);
+    setState(() => _saving = true);
+    try {
+      await Repo.saveProm(uid: widget.uid, joint: _joint, instrument: _def.instrument, score: score, answers: ans);
+      if (!mounted) return;
+      setState(() => _answers = List<int?>.filled(_def.questions.length, null));
+      showTbSnack(context, trG('Check-in saved: ${score.round()}% function', 'تم حفظ التقييم: ${score.round()}% وظيفة'),
+          color: kGreen, icon: Icons.fact_check);
+    } catch (e) {
+      if (mounted) {
+        showTbSnack(context, txf('Could not save your session: {0}', <Object?>[friendlyError(e, where: 'prom')]),
+            color: kRed, icon: Icons.cloud_off);
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final PromDef def = _def;
+    return Panel(
+      title: trG('Clinical Functional Check-in (PROMs)', 'تقييم وظيفي سريري (PROMs)'),
+      icon: Icons.fact_check,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+            stream: _stream,
+            builder: (BuildContext c, AsyncSnapshot<QuerySnapshot<Map<String, dynamic>>> snap) {
+              if (!snap.hasData || snap.data!.docs.isEmpty) return const SizedBox.shrink();
+              final List<PromEntry> list = sortedProms(snap.data!.docs.map(PromEntry.fromDoc).toList());
+              final PromEntry last = list.first;
+              final bool due = DateTime.now().difference(last.time).inDays >= 7;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    TagChip(
+                        text: trG('Latest: ${last.score.round()}% · ${last.instrument}', 'الأحدث: ${last.score.round()}% · ${last.instrument}'),
+                        color: kPrimary),
+                    Text(list.take(6).map((PromEntry e) => '${e.score.round()}%').toList().reversed.join(' → '),
+                        style: TextStyle(color: kMuted, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                    if (due) TagChip(text: trG('Weekly check-in due', 'حان موعد التقييم الأسبوعي'), color: kAmberText),
+                  ],
+                ),
+              );
+            },
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              for (final String j in kPromJoints) choicePill(label: tx(j), selected: _joint == j, onTap: () => _pickJoint(j)),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(def.name, style: TextStyle(color: kInk, fontWeight: FontWeight.w900, fontSize: 15)),
+          Text(trG('0 = no difficulty … 4 = extreme / unable. Score: 100% = full function.', '0 = لا صعوبة … 4 = شديد جداً / لا أستطيع. النتيجة: 100% = وظيفة كاملة.'),
+              style: TextStyle(color: kMuted, fontSize: 12)),
+          const SizedBox(height: 10),
+          for (int i = 0; i < def.questions.length; i++) ...<Widget>[
+            Text('${i + 1}. ${def.questions[i].text}', style: TextStyle(color: kInk, fontWeight: FontWeight.w700, fontSize: 13.5)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: <Widget>[
+                for (int v = 0; v < 5; v++)
+                  choicePill(
+                    label: '$v · ${trG(kPromScaleEn[v], kPromScaleAr[v])}',
+                    selected: _answers[i] == v,
+                    onTap: () => setState(() => _answers[i] = v),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+          ],
+          FilledButton.icon(
+            onPressed: _saving ? null : _save,
+            icon: const Icon(Icons.save),
+            label: Text(_saving ? tx('Saving…') : trG('Save check-in', 'حفظ التقييم')),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class ProgressTab extends StatefulWidget {
   const ProgressTab({super.key});
 
@@ -3654,11 +4053,14 @@ class _ProgressTabState extends State<ProgressTab> {
       children: <Widget>[
         _snapshot(context, me, mine),
         kGap,
+        ..._lsiSection(context, me, mine),
         _badges(context, me),
         kGap,
         _baselinePanel(context, mine),
         kGap,
         _romPanel(context, mine),
+        kGap,
+        PromCard(uid: me.uid),
       ],
     );
     final Widget right = Column(
@@ -3686,9 +4088,27 @@ class _ProgressTabState extends State<ProgressTab> {
   }
 
 
+  /// Limb Symmetry Index pills (only when a healthy-side baseline exists for an exercise with sessions).
+  List<Widget> _lsiSection(BuildContext context, UserProfile me, List<SessionLog> mine) {
+    final Map<String, double> lsi = lsiByExercise(me.healthyBaselines, mine);
+    if (lsi.isEmpty) return const <Widget>[];
+    return <Widget>[
+      Panel(
+        title: trG('Limb Symmetry Index (LSI)', 'مؤشر تماثل الأطراف (LSI)'),
+        icon: Icons.balance,
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[for (final MapEntry<String, double> e in lsi.entries) lsiPill(e.key, e.value)],
+        ),
+      ),
+      kGap,
+    ];
+  }
+
   // ------------------------------------------------ baseline vs. current ROM
   Widget _baselinePanel(BuildContext context, List<SessionLog> mine) {
-    const List<String> joints = <String>['Neck', 'Spine', 'Shoulder', 'Knee', 'Elbow'];
+    const List<String> joints = <String>['Neck', 'Spine', 'Shoulder', 'Knee', 'Elbow', 'Hand'];
     final List<Widget> rows = <Widget>[];
     for (final String j in joints) {
       final List<SessionLog> js = mine.where((SessionLog s) => s.joint == j).toList();
@@ -4426,9 +4846,20 @@ Capabilities: you can read images the person attaches. You can NOT create images
     try {
       recent = await Repo.recentSessions(me.uid, 5);
     } catch (_) {}
-    final String plan = kExercises
-        .map((ExerciseDef e) => '- ${e.name}: default target ${e.target.round()} deg (+/-${e.tolerance.round()}), 10 reps per set')
-        .join('\n');
+    // The patient's ACTUAL prescription (therapist / adaptive engine); library defaults only where none exists.
+    final String plan = kExercises.map((ExerciseDef e) {
+      final RehabRx? rx = me.rehabPlan[e.id];
+      final double target = rx?.target ?? e.target;
+      final int reps = rx?.reps ?? AdaptivePlanEngine.defaultReps;
+      final bool prescribed = rx != null && (rx.target != null || rx.reps != null);
+      final StringBuffer b = StringBuffer(
+          '- ${e.name}: ${prescribed ? 'PRESCRIBED' : 'default'} target ${target.round()} deg (+/-${e.tolerance.round()}), $reps reps per set');
+      if (rx?.sets != null) b.write(', ${rx!.sets} sets');
+      if (rx?.holdSeconds != null) b.write(', hold ${rx!.holdSeconds}s');
+      if (rx?.restSeconds != null) b.write(', rest ${rx!.restSeconds}s');
+      if (rx?.maxSafeAngle != null) b.write(', hard safe limit ${rx!.maxSafeAngle!.round()} deg');
+      return b.toString();
+    }).join('\n');
     final Map<String, SessionLog> latestPerExercise = <String, SessionLog>{};
     for (final SessionLog s in recent) {
       latestPerExercise.putIfAbsent(s.exerciseName, () => s);

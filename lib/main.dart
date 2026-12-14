@@ -6,8 +6,6 @@
 
 
 
-import 'dart:async';
-
 import 'firebase_options.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -203,17 +201,6 @@ class _AuthGateState extends State<AuthGate> {
         }
         final User? user = snap.data;
         if (user == null) return const AuthScreen();
-        // currentUser always carries the freshest emailVerified flag after a reload().
-        final User live = FirebaseAuth.instance.currentUser ?? user;
-        if (!live.emailVerified) {
-          return VerifyEmailScreen(
-            key: ValueKey<String>('verify-${live.uid}'),
-            user: live,
-            onRefreshed: () {
-              if (mounted) setState(() {});
-            },
-          );
-        }
         return ProfileLoader(key: ValueKey<String>(user.uid), uid: user.uid);
       },
     );
@@ -246,226 +233,6 @@ class ProfileLoader extends StatelessWidget {
         }
         return ProfileScope(profile: profile, child: const HomeShell());
       },
-    );
-  }
-}
-
-/// Shown instead of the app while the signed-in account's e-mail address is not verified.
-class VerifyEmailScreen extends StatefulWidget {
-  const VerifyEmailScreen({super.key, required this.user, required this.onRefreshed});
-
-  final User user;
-  final VoidCallback onRefreshed;
-
-  @override
-  State<VerifyEmailScreen> createState() => _VerifyEmailScreenState();
-}
-
-class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
-  static const int _cooldownSeconds = 30;
-
-  Timer? _timer;
-  int _cooldown = _cooldownSeconds; // a verification e-mail was just sent (or is about to be requested)
-  bool _checking = false;
-  bool _sending = false;
-  String? _message;
-  bool _messageIsError = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _startCooldown(); // a verification e-mail was just sent (registration) or can be re-sent after the cooldown
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  /// Restarts the resend cooldown. Call it inside setState() once the screen is built.
-  void _startCooldown() {
-    _timer?.cancel();
-    _cooldown = _cooldownSeconds;
-    _timer = Timer.periodic(const Duration(seconds: 1), (Timer t) {
-      if (!mounted) {
-        t.cancel();
-        return;
-      }
-      setState(() {
-        if (_cooldown > 0) _cooldown--;
-        if (_cooldown <= 0) t.cancel();
-      });
-    });
-  }
-
-  Future<void> _refresh() async {
-    if (_checking) return;
-    setState(() {
-      _checking = true;
-      _message = null;
-    });
-    try {
-      await FirebaseAuth.instance.currentUser?.reload();
-      final User? fresh = FirebaseAuth.instance.currentUser;
-      if (fresh != null && fresh.emailVerified) {
-        // Firestore rules read the email_verified claim from the ID token: force a new token now.
-        await fresh.getIdToken(true);
-        widget.onRefreshed();
-        return;
-      }
-      if (mounted) {
-        setState(() {
-          _messageIsError = true;
-          _message = trG('Your email is not verified yet. Open the link in the email we sent, then tap this button again.',
-              'لم يتم تأكيد بريدك الإلكتروني بعد. افتح الرابط في الرسالة التي أرسلناها ثم اضغط هذا الزر مرة أخرى.');
-        });
-      }
-    } on FirebaseAuthException catch (e) {
-      if (mounted) {
-        setState(() {
-          _messageIsError = true;
-          _message = authError(e);
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _messageIsError = true;
-          _message = friendlyError(e, where: 'auth');
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _checking = false);
-    }
-  }
-
-  Future<void> _resend() async {
-    if (_sending || _cooldown > 0) return;
-    setState(() {
-      _sending = true;
-      _message = null;
-    });
-    try {
-      await (FirebaseAuth.instance.currentUser ?? widget.user).sendEmailVerification();
-      if (mounted) {
-        setState(() {
-          _messageIsError = false;
-          _message = trG('Verification email sent. Please check your inbox and spam folder.',
-              'تم إرسال رسالة التحقق. يرجى مراجعة صندوق الوارد ومجلد الرسائل غير المرغوب فيها.');
-          _startCooldown();
-        });
-      }
-    } on FirebaseAuthException catch (e) {
-      if (mounted) {
-        setState(() {
-          _messageIsError = true;
-          _message = authError(e);
-          _startCooldown();
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _messageIsError = true;
-          _message = friendlyError(e, where: 'auth');
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _sending = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final String email = widget.user.email ?? '';
-    return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: <Color>[kBgTop, kBgBottom]),
-        ),
-        alignment: Alignment.center,
-        padding: const EdgeInsets.all(24),
-        child: SingleChildScrollView(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 480),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Center(
-                  child: Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(color: kNavy, borderRadius: BorderRadius.circular(20)),
-                    child: const Icon(Icons.healing, color: Colors.white, size: 36),
-                  ),
-                ),
-                const SizedBox(height: 18),
-                Panel(
-                  title: trG('Verify your email', 'تأكيد بريدك الإلكتروني'),
-                  icon: Icons.mark_email_unread_outlined,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Text(
-                        trG('We sent a verification link to:', 'أرسلنا رابط تأكيد إلى:'),
-                        style: TextStyle(color: kInk, fontSize: 14, height: 1.45),
-                      ),
-                      const SizedBox(height: 6),
-                      SelectableText(
-                        email,
-                        textDirection: TextDirection.ltr,
-                        style: TextStyle(color: kPrimary, fontWeight: FontWeight.w800, fontSize: 15),
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        trG('Open the email and tap the link, then come back here and press “I’ve verified my email”. If you cannot find it, check your spam / junk folder.',
-                            'افتح الرسالة واضغط على الرابط، ثم عد إلى هنا واضغط «لقد أكدت بريدي». إذا لم تجدها فتحقق من مجلد الرسائل غير المرغوب فيها.'),
-                        style: TextStyle(color: kMuted, fontSize: 13, height: 1.45),
-                      ),
-                      if (_message != null) ...<Widget>[
-                        const SizedBox(height: 12),
-                        Text(
-                          _message!,
-                          style: TextStyle(color: _messageIsError ? kRed : kGreen, fontWeight: FontWeight.w700, fontSize: 13),
-                        ),
-                      ],
-                      const SizedBox(height: 16),
-                      FilledButton.icon(
-                        onPressed: _checking ? null : _refresh,
-                        icon: _checking
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(strokeWidth: 2.4, color: Colors.white),
-                              )
-                            : const Icon(Icons.refresh),
-                        label: Text(trG('I’ve verified my email / Refresh', 'لقد أكدت بريدي / تحديث')),
-                      ),
-                      const SizedBox(height: 10),
-                      OutlinedButton.icon(
-                        onPressed: (_sending || _cooldown > 0) ? null : _resend,
-                        icon: _sending
-                            ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2.4))
-                            : const Icon(Icons.send_outlined),
-                        label: Text(_cooldown > 0
-                            ? txf(trG('Resend verification email ({0}s)', 'إعادة إرسال رسالة التحقق ({0} ث)'), <Object?>[_cooldown])
-                            : trG('Resend verification email', 'إعادة إرسال رسالة التحقق')),
-                      ),
-                      const SizedBox(height: 6),
-                      TextButton.icon(
-                        onPressed: () => FirebaseAuth.instance.signOut(),
-                        icon: const Icon(Icons.logout),
-                        label: Text(tx('Sign out')),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -715,12 +482,6 @@ class _AuthScreenState extends State<AuthScreen> {
           await user.updateDisplayName(name);
         } catch (e) {
           debugPrint('[TherapyBuddy] could not set display name: $e');
-        }
-        try {
-          await user.sendEmailVerification();
-        } catch (e) {
-          // The verification screen has a "Resend" button, so this is not fatal.
-          debugPrint('[TherapyBuddy] could not send verification email: $e');
         }
       }
     } on FirebaseAuthException catch (e) {

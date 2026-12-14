@@ -90,6 +90,9 @@ double? readLiveAngle(ExerciseKind kind) {
     if (js.context['isPersonDetected'] != true) return null;
     final dynamic angles = js.context['liveAngles'];
     if (angles is! js.JsObject) return null;
+    // Invisible / low-confidence joints must never report a fake 0° angle.
+    final dynamic valid = js.context['anglesValid'];
+    if (valid is! js.JsObject || valid[kind.name] != true) return null;
     final dynamic v = angles[kind.name];
     if (v is num && v.isFinite) return v.toDouble();
   } catch (_) {}
@@ -169,6 +172,36 @@ void startSpeechSafe(String langCode) {
 void stopSpeechSafe() {
   try {
     if (js.context.hasProperty('stopSpeechRecognition')) js.context.callMethod('stopSpeechRecognition');
+  } catch (_) {}
+}
+
+/// Tap-to-Talk (manual Whisper): starts recording from the microphone. [langCode] is 'ar' or 'en'.
+void startManualWhisperSafe(String langCode) {
+  try {
+    if (js.context.hasProperty('startManualWhisper')) {
+      js.context.callMethod('startManualWhisper', <dynamic>[langCode]);
+    }
+  } catch (e) {
+    debugPrint('[TherapyBuddy] startManualWhisper failed: $e');
+  }
+}
+
+/// Tap-to-Talk (manual Whisper): stops recording and sends the audio to Whisper; the transcript is then
+/// available through takeSpeechTranscript().
+void stopManualWhisperSafe() {
+  try {
+    if (js.context.hasProperty('stopManualWhisperAndTranscribe')) {
+      js.context.callMethod('stopManualWhisperAndTranscribe');
+    }
+  } catch (e) {
+    debugPrint('[TherapyBuddy] stopManualWhisperAndTranscribe failed: $e');
+  }
+}
+
+/// Discards a manual recording / pending transcription without sending anything (tab hidden, screen closed).
+void cancelManualWhisperSafe() {
+  try {
+    if (js.context.hasProperty('cancelManualWhisper')) js.context.callMethod('cancelManualWhisper');
   } catch (_) {}
 }
 
@@ -268,6 +301,35 @@ Future<void> _googleTtsChain = Future<void>.value();
 html.AudioElement? _googleAudio;
 Completer<bool>? _googleAudioDone;
 bool _browserVoicesWaited = false;
+
+/// ONE persistent <audio> element that is "unlocked" by a user gesture, so the browser's autoplay policy
+/// never blocks the Google Translate TTS fallback later (when playback starts from a timer, not a click).
+html.AudioElement? _ttsAudio;
+bool _ttsAudioUnlocked = false;
+
+/// Tiny silent WAV (44 bytes of header + 1 sample) used only to unlock audio playback.
+const String _kSilentWav =
+    'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+
+/// Call from a click handler (Start Set / Talk to Coach): plays a silent clip on the shared audio element.
+void unlockAudioPlayback() {
+  if (_ttsAudioUnlocked) return;
+  try {
+    final html.AudioElement a = _ttsAudio ??= html.AudioElement();
+    // Google Translate TTS rejects audio requests that carry a Referer header: must be set BEFORE src.
+    a.setAttribute('referrerpolicy', 'no-referrer');
+    a
+      ..src = _kSilentWav
+      ..volume = 0.0;
+    a.play().then((_) {
+      _ttsAudioUnlocked = true;
+      a.pause();
+      a.volume = 1.0;
+    }).catchError((Object _) {
+      // Not allowed yet (no real user gesture): try again on the next click.
+    });
+  } catch (_) {}
+}
 
 void browserSpeechCancel() {
   // Stop the Google Translate fallback audio (if any) and release every queued chunk.
@@ -395,7 +457,10 @@ List<String> chunkForTts(String text, {int maxLen = 180}) {
 
 /// Plays one audio URL and completes true when it ends, false on error / cancel / timeout.
 Future<bool> _playAudioUrl(String url, int gen) async {
-  final html.AudioElement audio = html.AudioElement()
+  final html.AudioElement audio = _ttsAudio ??= html.AudioElement();
+  // Google Translate TTS rejects audio requests that carry a Referer header: must be set BEFORE src.
+  audio.setAttribute('referrerpolicy', 'no-referrer');
+  audio
     ..src = url
     ..preload = 'auto'
     ..volume = 1.0;
@@ -406,6 +471,7 @@ Future<bool> _playAudioUrl(String url, int gen) async {
     if (!done.isCompleted) done.complete(true);
   });
   final StreamSubscription<html.Event> errSub = audio.onError.listen((_) {
+    debugPrint('[TherapyBuddy] audio element error (code ${audio.error?.code}) for $url');
     if (!done.isCompleted) done.complete(false);
   });
   try {
@@ -440,7 +506,14 @@ Future<bool> googleTranslateSpeak(String text, String langCode) async {
     for (final String chunk in chunkForTts(text)) {
       if (gen != _googleTtsGen) break; // cancelled / interrupted
       final String url = 'https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=$tl&q=${Uri.encodeComponent(chunk)}';
-      final bool ok = await _playAudioUrl(url, gen);
+      bool ok = await _playAudioUrl(url, gen);
+      if (!ok && gen == _googleTtsGen) {
+        // The client=tw-ob URL failed for this chunk: retry it once with client=gtx before giving up.
+        debugPrint('[TherapyBuddy] TTS chunk failed with client=tw-ob, retrying with client=gtx');
+        final String retryUrl = 'https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=$tl&q=${Uri.encodeComponent(chunk)}';
+        ok = await _playAudioUrl(retryUrl, gen);
+        if (!ok) debugPrint('[TherapyBuddy] TTS chunk failed with client=gtx as well');
+      }
       if (!ok) {
         if (gen != _googleTtsGen) break;
         if (!anyPlayed) return false;
@@ -479,13 +552,20 @@ Future<bool> _safeGoogleSpeak(String text, String langCode) async {
 }
 
 /// Speaks [text] with window.speechSynthesis. For Arabic ([lang] starting with "ar") the best
-/// installed voice is chosen (ar-EG, ar-SA, ar-AE first); voices that load asynchronously are awaited.
-/// When the browser has NO Arabic voice, the text is spoken through Google Translate TTS instead so
-/// the coach is never silent (and never reads Arabic with an English accent).
+/// installed voice is chosen (ar-EG > ar-SA > ar-AE > Google / Microsoft Arabic); voices that load
+/// asynchronously are awaited. When the browser has NO Arabic voice, or speechSynthesis does not start
+/// within 900 ms, the text is spoken through Google Translate TTS on an unlocked <audio> element instead,
+/// so the coach is never silent (and never reads Arabic with an English accent).
 /// Completes when playback ends. Returns false when nothing could be spoken (so callers can report it).
+/// The microphone is ALWAYS un-muted afterwards (finally block + hard timeout).
 Future<bool> browserSpeak(String text, String lang, {int maxWaitMs = 40000}) async {
   final bool wantsArabic = lang.toLowerCase().startsWith('ar');
   final int mySeq = ++_browserSpeakSeq;
+  // Hard safety net: whatever happens below, the microphone is released after this long.
+  final int hardMs = (text.length * 130 + 12000).clamp(12000, maxWaitMs + 12000).toInt();
+  final Timer hardRelease = Timer(Duration(milliseconds: hardMs), () {
+    if (mySeq == _browserSpeakSeq) pauseSpeechForTtsSafe(false);
+  });
   try {
     if (!browserSpeechAvailable) {
       return wantsArabic ? await _safeGoogleSpeak(text, 'ar') : false;
@@ -493,9 +573,9 @@ Future<bool> browserSpeak(String text, String lang, {int maxWaitMs = 40000}) asy
     final js.JsObject synth = js.context['speechSynthesis'] as js.JsObject;
     js.JsObject? arabicVoice;
     if (wantsArabic) {
-      // ar-EG > ar-SA > ar-AE > Google العربية > Microsoft (see _pickBrowserArabicVoice)
       final js.JsArray? voices = await _awaitBrowserVoices(synth, maxWaitMs: 2500);
       if (voices != null) arabicVoice = _pickBrowserArabicVoice(voices);
+      // No installed Arabic voice (typical for desktop Chrome / Edge): go straight to the audio fallback.
       if (arabicVoice == null) return await _safeGoogleSpeak(text, 'ar');
     }
     final js.JsObject utter = js.JsObject(js.context['SpeechSynthesisUtterance'] as js.JsFunction, <dynamic>[text]);
@@ -513,23 +593,32 @@ Future<bool> browserSpeak(String text, String lang, {int maxWaitMs = 40000}) asy
     final Stopwatch sw = Stopwatch()..start();
     bool started = false;
     while (sw.elapsedMilliseconds < capMs) {
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-      final bool speaking = synth['speaking'] == true || synth['pending'] == true;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final bool speaking = synth['speaking'] == true;
       if (speaking) {
         started = true;
-      } else if (started || sw.elapsedMilliseconds > 900) {
-        break; // finished (or it never started: do not hang)
+      } else if (started) {
+        break; // finished
+      } else if (sw.elapsedMilliseconds > 900) {
+        break; // speechSynthesis never started within 900 ms: do not hang
       }
     }
-    if (!started && wantsArabic) {
-      // The browser accepted the utterance but produced no sound: use the audible fallback.
-      return await _safeGoogleSpeak(text, 'ar');
+    if (!started) {
+      try {
+        synth.callMethod('cancel');
+      } catch (_) {}
+      if (wantsArabic) {
+        // The browser accepted the utterance but produced no sound: use the audible fallback.
+        return await _safeGoogleSpeak(text, 'ar');
+      }
+      return false;
     }
     return true;
   } catch (e) {
     debugPrint('[TherapyBuddy] browserSpeak failed: $e');
     return wantsArabic ? await _safeGoogleSpeak(text, 'ar') : false;
   } finally {
+    hardRelease.cancel();
     // The microphone must never stay muted. Skip only if a newer browserSpeak call has taken over.
     if (mySeq == _browserSpeakSeq) pauseSpeechForTtsSafe(false);
   }
@@ -892,10 +981,26 @@ class Repo {
       clinicalNotes(patientId).orderBy('timestamp', descending: true).limit(20).snapshots();
 
   // ------------------------------------------------------------ therapist prescription
-  /// users/{patientId}.rehabPlan.{exerciseId} = {target, reps}
-  static Future<void> saveExercisePlan(String patientId, String exerciseId, double target, int reps) {
+  /// users/{patientId}.rehabPlan.{exerciseId} = {target, reps, holdSeconds, maxSafeAngle?, sets, restSeconds}
+  static Future<void> saveExercisePlan(
+    String patientId,
+    String exerciseId,
+    double target,
+    int reps, {
+    int? holdSeconds,
+    double? maxSafeAngle,
+    int? sets,
+    int? restSeconds,
+  }) {
     return users.doc(patientId).update(<String, dynamic>{
-      'rehabPlan.$exerciseId': <String, dynamic>{'target': target, 'reps': reps},
+      'rehabPlan.$exerciseId': <String, dynamic>{
+        'target': target,
+        'reps': reps,
+        if (holdSeconds != null) 'holdSeconds': clampI(holdSeconds, 0, 10),
+        if (maxSafeAngle != null && maxSafeAngle > 0) 'maxSafeAngle': maxSafeAngle,
+        if (sets != null) 'sets': clampI(sets, 1, 10),
+        if (restSeconds != null) 'restSeconds': clampI(restSeconds, 15, 180),
+      },
       'rehabPlanUpdatedAt': Timestamp.now(),
     });
   }
@@ -905,6 +1010,46 @@ class Repo {
       'rehabPlan.$exerciseId': FieldValue.delete(),
       'rehabPlanUpdatedAt': Timestamp.now(),
     });
+  }
+
+  // ------------------------------------------------------------ healthy-side baseline (LSI)
+  /// users/{uid}.healthyBaselines.{exerciseId} = average peak angle of the healthy side.
+  static Future<void> saveHealthyBaseline(String uid, String exerciseId, double avgPeak) {
+    return users.doc(uid).update(<String, dynamic>{'healthyBaselines.$exerciseId': avgPeak});
+  }
+
+  // ------------------------------------------------------------ PROMs
+  /// users/{uid}/proms/{promId}
+  static CollectionReference<Map<String, dynamic>> proms(String uid) => users.doc(uid).collection('proms');
+
+  static Stream<QuerySnapshot<Map<String, dynamic>>> promsStream(String uid) =>
+      proms(uid).orderBy('timestamp', descending: true).limit(30).snapshots();
+
+  static Future<void> saveProm({
+    required String uid,
+    required String joint,
+    required String instrument,
+    required double score,
+    required List<int> answers,
+  }) {
+    return proms(uid).add(<String, dynamic>{
+      'joint': joint,
+      'instrument': instrument,
+      'score': clampD(score, 0, 100),
+      'answers': answers.map((int a) => clampI(a, 0, 4)).toList(),
+      'timestamp': Timestamp.now(),
+    });
+  }
+
+  /// Newest first. Used by the AI summary / PDF export (failures are non-fatal: returns an empty list).
+  static Future<List<PromEntry>> recentProms(String uid, {int n = 20}) async {
+    try {
+      final QuerySnapshot<Map<String, dynamic>> snap =
+          await proms(uid).orderBy('timestamp', descending: true).limit(n).get();
+      return snap.docs.map(PromEntry.fromDoc).toList();
+    } catch (_) {
+      return <PromEntry>[];
+    }
   }
 
   static Future<void> saveTherapistNote(String patientId, String note, String therapistName) {
@@ -1133,7 +1278,8 @@ String describeSessions(List<SessionLog> list) {
       .map((SessionLog s) =>
           '- ${fmtDateTime(s.time)} | ${s.exerciseName} | reps ${s.reps} (optimal ${s.goodReps}, form ${s.formScore}%) | '
           'avg peak ${s.peakAngle.round()} deg of target ${s.target.round()} deg | ROM ${s.romPercent.round()}% | '
-          'pain ${s.pain}/10 | symptoms: ${s.symptoms.join(', ')}')
+          'pain ${s.pain}/10 | symptoms: ${s.symptoms.join(', ')}'
+          '${s.painAngles.isEmpty ? '' : ' | pain reported at joint angles: ${painAnglesText(s.painAngles)}'}')
       .join('\n');
 }
 
@@ -1300,11 +1446,42 @@ String rehabBotReply(String input) {
 }
 
 
-/// Rule-based fallback used when Gemini is not configured or unreachable.
+/// One-line description of the newest PROM score (and the previous one), '' when there is none.
+String promSummaryText(List<PromEntry> proms) {
+  if (proms.isEmpty) return '';
+  final List<PromEntry> l = sortedProms(proms);
+  final PromEntry latest = l.first;
+  final String joint = latest.joint.isEmpty ? '' : ' (${latest.joint.toLowerCase()})';
+  final String prev = l.length > 1 ? ', previous ${l[1].score.round()}%' : '';
+  return '${latest.instrument.isEmpty ? 'PROM' : latest.instrument}$joint ${latest.score.round()}% of full function$prev';
+}
+
+/// "Knee Extension 88% of healthy side; ..." ('' when no healthy-side baseline exists).
+String lsiSummaryText(Patient p, List<SessionLog> sessionsAsc) {
+  final Map<String, double> m = lsiByExercise(p.healthyBaselines, sessionsAsc);
+  if (m.isEmpty) return '';
+  return m.entries.map((MapEntry<String, double> e) => '${exerciseById(e.key).name} ${e.value.round()}% of healthy side').join('; ');
+}
+
+/// "10/12 Knee Squat: 85°, 92°" for the newest sessions that recorded painful angles ('' when none).
+String painArcSummaryText(List<SessionLog> sessionsAsc, {int maxSessions = 3}) {
+  final List<SessionLog> withArc = sessionsAsc.reversed.where((SessionLog s) => s.painAngles.isNotEmpty).take(maxSessions).toList();
+  if (withArc.isEmpty) return '';
+  return withArc.map((SessionLog s) => '${s.time.day}/${s.time.month} ${s.exerciseName}: ${painAnglesText(s.painAngles)}').join('; ');
+}
+
+/// Rule-based fallback used when Gemini is not configured or unreachable. Output is a SOAP note:
+/// four plain-text paragraphs starting with "Subjective:", "Objective:", "Assessment:" and "Plan:".
 /// [s] must be sorted oldest → newest.
-String buildClinicalSummary(Patient p, List<SessionLog> s) {
+String buildClinicalSummary(Patient p, List<SessionLog> s, {List<PromEntry> proms = const <PromEntry>[]}) {
+  final String promTxt = promSummaryText(proms);
+  final String lsiTxt = lsiSummaryText(p, s);
+  final String arcTxt = painArcSummaryText(s);
   if (s.isEmpty) {
-    return 'Assessment: No sessions recorded for ${p.name} yet.\n'
+    return 'Subjective: No sessions recorded for ${p.name} yet, so there is no patient-reported pain data.'
+        '${promTxt.isEmpty ? '' : ' Latest functional check-in: $promTxt.'}\n'
+        'Objective: No range-of-motion or movement-quality data has been logged.\n'
+        'Assessment: Insufficient data to assess progress.\n'
         'Plan: Schedule a supervised baseline session to capture ROM and pain before prescribing load.';
   }
   final SessionLog first = s.first;
@@ -1320,46 +1497,65 @@ String buildClinicalSummary(Patient p, List<SessionLog> s) {
       ? 'decreased from ${first.pain}/10 to ${last.pain}/10'
       : (painDelta > 0 ? 'increased from ${first.pain}/10 to ${last.pain}/10' : 'unchanged at ${last.pain}/10');
   final String sign = romDelta >= 0 ? '+' : '';
+  final List<String> syms = last.symptoms.where((String x) => x != 'None reported').toList();
 
-  final String line1 = 'Assessment: ${p.name} shows $trend in ${last.joint.toLowerCase()} ROM '
-      '(${first.romPercent.round()}% → ${last.romPercent.round()}% of target, $sign${romDelta.round()} pts over ${s.length} sessions); '
-      'pain $painTrend, recent form accuracy ${avgForm.round()}%.';
+  final String subjective = 'Subjective: ${p.name} reports pain that $painTrend across ${s.length} logged session(s); '
+      'latest pain ${last.pain}/10 ${syms.isEmpty ? 'with no additional symptoms reported' : 'with ${syms.join(', ').toLowerCase()}'}.'
+      '${promTxt.isEmpty ? '' : ' Functional check-in: $promTxt.'}';
 
-  String line2;
+  final String objective = 'Objective: ${last.joint} ROM ${first.romPercent.round()}% → ${last.romPercent.round()}% of target '
+      '($sign${romDelta.round()} pts); latest average peak ${last.peakAngle.round()}° vs target ${last.target.round()}°; '
+      'recent form accuracy ${avgForm.round()}%; $flags red-flag session(s) (pain ≥ 8).'
+      '${arcTxt.isEmpty ? '' : ' Pain reported at joint angles: $arcTxt.'}'
+      '${lsiTxt.isEmpty ? '' : ' Limb symmetry (LSI): $lsiTxt.'}';
+
+  final String assessment = 'Assessment: ${p.name} shows $trend in ${last.joint.toLowerCase()} ROM with pain $painTrend'
+      '${last.isCritical ? '; the most recent session was a red-flag episode' : ''}.'
+      '${arcTxt.isEmpty ? '' : ' A painful arc is documented at the angles above.'}';
+
+  String plan;
   if (last.isCritical || (flags >= 2 && painDelta > 0)) {
-    line2 = 'Plan: ⚠️ $flags red-flag pain episode(s) with ${painDelta > 0 ? 'rising' : 'persistent'} pain — hold load progression, '
+    plan = 'Plan: ⚠️ $flags red-flag pain episode(s) with ${painDelta > 0 ? 'rising' : 'persistent'} pain — hold load progression, '
         'arrange urgent review within 24 h and screen for effusion/inflammation before resuming.';
   } else if (romDelta >= 8 && painDelta <= 0) {
-    line2 = 'Plan: Progress loading by 10–15% and add end-range ${last.joint.toLowerCase()} work; reassess ROM in 1 week.';
+    plan = 'Plan: Progress loading by 10–15% and add end-range ${last.joint.toLowerCase()} work; reassess ROM in 1 week.';
   } else if (romDelta < 2) {
-    line2 = 'Plan: Plateau detected — add manual mobilisation, review home-programme adherence and adjust exercise dosage.';
+    plan = 'Plan: Plateau detected — add manual mobilisation, review home-programme adherence and adjust exercise dosage.';
   } else {
-    line2 = 'Plan: Continue the current programme with emphasis on form quality; re-evaluate pain and ROM at the next follow-up.';
+    plan = 'Plan: Continue the current programme with emphasis on form quality; re-evaluate pain and ROM at the next follow-up.';
   }
-  return '$line1\n$line2';
+  return '$subjective\n$objective\n$assessment\n$plan';
 }
 
-/// Sends the patient's real recent sessions to Groq (direct REST call) and returns
-/// "Assessment: … / Plan: …". Falls back to the rule-based summary (clearly labelled,
-/// with the real error message) if the AI is unavailable.
-Future<String> generateAiSummary(Patient p, List<SessionLog> sessionsAsc) async {
-  if (sessionsAsc.isEmpty) return buildClinicalSummary(p, sessionsAsc);
+bool _isSoap(String t) => <String>['Subjective:', 'Objective:', 'Assessment:', 'Plan:'].every(t.contains);
+
+/// Sends the patient's real recent sessions to Groq (direct REST call) and returns a SOAP note
+/// ("Subjective: … / Objective: … / Assessment: … / Plan: …"). Falls back to the rule-based SOAP note
+/// (clearly labelled, with the real error message) if the AI is unavailable.
+Future<String> generateAiSummary(Patient p, List<SessionLog> sessionsAsc, {List<PromEntry> proms = const <PromEntry>[]}) async {
+  if (sessionsAsc.isEmpty) return buildClinicalSummary(p, sessionsAsc, proms: proms);
   if (!geminiConfigured) {
-    return '${buildClinicalSummary(p, sessionsAsc)}\n(Rule-based draft — set kGeminiApiKey to your Groq key to enable AI summaries.)';
+    return '${buildClinicalSummary(p, sessionsAsc, proms: proms)}\n(Rule-based draft — set kGeminiApiKey to your Groq key to enable AI summaries.)';
   }
   try {
     final List<SessionLog> last = sessionsAsc.length > 10 ? sessionsAsc.sublist(sessionsAsc.length - 10) : sessionsAsc;
     final int flags = sessionsAsc.where((SessionLog s) => s.isCritical).length;
     const String system = '''
 You are a clinical documentation assistant for a licensed physiotherapist.
-Write a concise clinical note from the patient's logged home-rehab data ONLY. Never invent facts, diagnoses or numbers that are not in the data.
-Output exactly two paragraphs of plain text (no markdown, no bullet characters, no headings other than the labels):
-Assessment: 2-4 sentences covering range-of-motion trend (% of target), pain trend (0-10), form accuracy, adherence and any red flags (pain >= 8).
+Write a concise SOAP note from the patient's logged home-rehab data ONLY. Never invent facts, diagnoses or numbers that are not in the data.
+Output exactly four paragraphs of plain text (no markdown, no bullet characters, no headings other than the labels), in this order:
+Subjective: 1-3 sentences on patient-reported pain (0-10) trend, reported symptoms and, if provided, the latest functional questionnaire (PROM) score (0-100%, 100% = full function).
+Objective: 2-4 sentences on range-of-motion trend (% of target and peak angles), form accuracy, adherence, red flags (pain >= 8), the joint angles at which pain was reported (painful arc) if provided, and the Limb Symmetry Index (LSI %) if provided.
+Assessment: 2-3 sentences interpreting progress, the painful arc and symmetry if provided, and any red flags.
 Plan: 2-4 sentences with concrete next steps for the therapist (progression, regression, review timing, what to monitor). Do not recommend medication.
-Start the first paragraph with "Assessment:" and the second with "Plan:".
+Start the paragraphs with "Subjective:", "Objective:", "Assessment:" and "Plan:" respectively. Omit any item that is not in the data instead of guessing.
 ''';
+    final String promTxt = promSummaryText(proms);
+    final String lsiTxt = lsiSummaryText(p, sessionsAsc);
     final String prompt = 'Patient: ${p.name}\n'
         'Total sessions logged: ${sessionsAsc.length}; red-flag sessions (pain >= 8): $flags\n'
+        '${promTxt.isEmpty ? '' : 'Latest PROM: $promTxt\n'}'
+        '${lsiTxt.isEmpty ? '' : 'Limb Symmetry Index (injured peak / healthy-side baseline): $lsiTxt\n'}'
         'Most recent ${last.length} sessions (oldest first):\n${describeSessions(last)}';
     final String raw = await geminiGenerate(
       systemInstruction: system,
@@ -1375,10 +1571,11 @@ Start the first paragraph with "Assessment:" and the second with "Plan:".
     );
     final String text = cleanAi(raw);
     if (text.isEmpty) throw GeminiException('The AI returned an empty answer.');
+    if (!_isSoap(text)) throw GeminiException('The AI answer was not in SOAP format.');
     return text;
   } catch (e) {
     debugPrint('[TherapyBuddy] clinical summary AI failed: $e');
-    return '${buildClinicalSummary(p, sessionsAsc)}\n(${trG('AI summary unavailable right now — rule-based draft shown.', 'الملخص الذكي غير متاح الآن — تم عرض مسودة قائمة على القواعد.')})';
+    return '${buildClinicalSummary(p, sessionsAsc, proms: proms)}\n(${trG('AI summary unavailable right now — rule-based draft shown.', 'الملخص الذكي غير متاح الآن — تم عرض مسودة قائمة على القواعد.')})';
   }
 }
 
@@ -1390,6 +1587,7 @@ Future<Uint8List> buildMedicalReportPdf({
   required List<SessionLog> sessionsAsc,
   required String assessment,
   required String therapistName,
+  List<PromEntry> proms = const <PromEntry>[],
 }) async {
   pw.ThemeData theme;
   try {
@@ -1492,6 +1690,28 @@ Future<Uint8List> buildMedicalReportPdf({
   }
 
   final List<SessionLog> adaptive = sessionsAsc.reversed.where((SessionLog s) => s.adaptation != null).take(8).toList();
+  final List<SessionLog> withArc = sessionsAsc.reversed.where((SessionLog s) => s.painAngles.isNotEmpty).take(8).toList();
+  final Map<String, double> lsi = lsiByExercise(patient.healthyBaselines, sessionsAsc);
+  final List<PromEntry> promList = sortedProms(proms);
+
+  // SOAP paragraph: the label (Subjective / Objective / Assessment / Plan) is bold.
+  pw.Widget soapLine(String raw) {
+    final String line = raw.replaceAll('⚠️', '[!]').replaceAll('→', '->');
+    final RegExpMatch? m = RegExp(r'^(Subjective|Objective|Assessment|Plan):\s*').firstMatch(line);
+    const pw.TextStyle base = pw.TextStyle(fontSize: 10, lineSpacing: 2, color: ink);
+    if (m == null) return pw.Text(line, style: base);
+    return pw.RichText(
+      text: pw.TextSpan(
+        style: base,
+        children: <pw.InlineSpan>[
+          pw.TextSpan(
+              text: '${m.group(1)}: ',
+              style: pw.TextStyle(fontWeight: pw.FontWeight.bold, color: navy, fontSize: 10)),
+          pw.TextSpan(text: line.substring(m.end)),
+        ],
+      ),
+    );
+  }
 
   final pw.Document doc = pw.Document(
     theme: theme,
@@ -1547,6 +1767,33 @@ Future<Uint8List> buildMedicalReportPdf({
             stat('Red flags', '$flags'),
           ],
         ),
+        if (lsi.isNotEmpty || promList.isNotEmpty || withArc.isNotEmpty) ...<pw.Widget>[
+          pw.SizedBox(height: 14),
+          pw.Text('Functional outcomes',
+              style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: navy)),
+          pw.SizedBox(height: 6),
+          for (final MapEntry<String, double> e in lsi.entries)
+            pw.Padding(
+              padding: const pw.EdgeInsets.only(bottom: 3),
+              child: pw.Text('${exerciseById(e.key).name}: ${lsiText(e.value, arabic: false)}',
+                  style: const pw.TextStyle(fontSize: 9.5, color: ink)),
+            ),
+          if (promList.isNotEmpty)
+            pw.Padding(
+              padding: const pw.EdgeInsets.only(bottom: 3),
+              child: pw.Text(
+                'Latest PROM: ${promSummaryText(promList)} (${fmtDateTime(promList.first.time)}). '
+                'History (newest first): ${promList.take(6).map((PromEntry e) => '${e.score.round()}%').join(', ')}',
+                style: const pw.TextStyle(fontSize: 9.5, color: ink),
+              ),
+            ),
+          for (final SessionLog s in withArc)
+            pw.Padding(
+              padding: const pw.EdgeInsets.only(bottom: 3),
+              child: pw.Text('Pain angles - ${fmtDateTime(s.time)} - ${s.exerciseName}: ${painAnglesText(s.painAngles)}',
+                  style: const pw.TextStyle(fontSize: 9.5, color: ink)),
+            ),
+        ],
         pw.SizedBox(height: 16),
         pw.Text('Progress trends (last ${trend.length} sessions, oldest to newest)',
             style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: navy)),
@@ -1628,7 +1875,7 @@ Future<Uint8List> buildMedicalReportPdf({
               ),
             ),
         pw.SizedBox(height: 18),
-        pw.Text('Clinical assessment & plan',
+        pw.Text('Clinical note (SOAP)',
             style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: navy)),
         pw.SizedBox(height: 6),
         pw.Container(
@@ -1645,8 +1892,7 @@ Future<Uint8List> buildMedicalReportPdf({
               for (final String line in assessment.split('\n').where((String l) => l.trim().isNotEmpty))
                 pw.Padding(
                   padding: const pw.EdgeInsets.only(bottom: 6),
-                  child: pw.Text(line.replaceAll('⚠️', '[!]').replaceAll('→', '->'),
-                      style: const pw.TextStyle(fontSize: 10, lineSpacing: 2, color: ink)),
+                  child: soapLine(line),
                 ),
             ],
           ),

@@ -184,7 +184,8 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
       _generating = true;
       _summary = null;
     });
-    final String text = await generateAiSummary(p, all);
+    final List<PromEntry> proms = await Repo.recentProms(p.id);
+    final String text = await generateAiSummary(p, all, proms: proms);
     if (!mounted) return;
     setState(() {
       _summary = text;
@@ -217,12 +218,14 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
   Future<void> _exportPdf(Patient p, List<SessionLog> all, UserProfile me) async {
     setState(() => _exporting = true);
     try {
-      final String assessment = _summary ?? buildClinicalSummary(p, all);
+      final List<PromEntry> proms = await Repo.recentProms(p.id);
+      final String assessment = _summary ?? buildClinicalSummary(p, all, proms: proms);
       final Uint8List bytes = await buildMedicalReportPdf(
         patient: p,
         sessionsAsc: all,
         assessment: assessment,
         therapistName: me.name,
+        proms: proms,
       );
       final String safeName = p.name.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_');
       await Printing.sharePdf(bytes: bytes, filename: 'TherapyBuddy_Report_${safeName}_${dateKey(DateTime.now())}.pdf');
@@ -479,13 +482,15 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
             height: 250,
             child: recent.isEmpty
                 ? Center(child: Text(tx('No sessions recorded yet.'), style: TextStyle(color: kMuted)))
-                : CustomPaint(
+                : Tooltip(
+                    message: _trendTip(recent),
+                    child: CustomPaint(
                     painter: TrendChartPainter(
                       rom: recent.map((SessionLog e) => e.romPercent).toList(),
                       pain: recent.map((SessionLog e) => e.pain).toList(),
                       labels: recent.map((SessionLog e) => '${e.time.day}/${e.time.month}').toList(),
                     ),
-                  ),
+                  )),
           ),
           const SizedBox(height: 10),
           Wrap(
@@ -498,6 +503,7 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
               LegendDot(color: kGreen, label: tx('Target ROM')),
             ],
           ),
+          _outcomesBlock(context, p, all),
           const SizedBox(height: 18),
           Divider(color: kBorder),
           const SizedBox(height: 12),
@@ -580,6 +586,77 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
           _clinicalNotesHistory(context, p),
         ],
       ),
+    );
+  }
+
+  /// Tooltip text for the trend chart: latest session numbers + painful-arc angles.
+  String _trendTip(List<SessionLog> recent) {
+    if (recent.isEmpty) return '';
+    final SessionLog l = recent.last;
+    final String arc = l.painAngles.isEmpty
+        ? ''
+        : '\n${trG('Pain reported at', 'الألم عند')}: ${painAnglesText(l.painAngles)}';
+    return '${exNameL(l.exerciseName)} · ROM ${l.romPercent.round()}% · ${trG('Pain', 'الألم')} ${l.pain}/10$arc';
+  }
+
+  /// Limb symmetry pills, painful-arc summary and the PROM trend for the selected patient (nothing when empty).
+  Widget _outcomesBlock(BuildContext context, Patient p, List<SessionLog> all) {
+    final Map<String, double> lsi = lsiByExercise(p.healthyBaselines, all);
+    final List<SessionLog> arcs = all.reversed.where((SessionLog s) => s.painAngles.isNotEmpty).take(3).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (lsi.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 12),
+          Wrap(spacing: 8, runSpacing: 8, children: <Widget>[for (final MapEntry<String, double> e in lsi.entries) lsiPill(e.key, e.value)]),
+        ],
+        if (arcs.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 12),
+          Text(trG('Painful arc (angles where pain was reported)', 'القوس المؤلم (زوايا الإبلاغ عن الألم)'),
+              style: TextStyle(color: kInk, fontWeight: FontWeight.w800, fontSize: 13.5)),
+          const SizedBox(height: 4),
+          for (final SessionLog s in arcs)
+            Text('${s.time.day}/${s.time.month} · ${exNameL(s.exerciseName)}: ${painAnglesText(s.painAngles)}',
+                style: TextStyle(color: kRed, fontSize: 12.5, fontWeight: FontWeight.w700)),
+        ],
+        StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          key: ValueKey<String>('proms_${p.id}'),
+          stream: Repo.promsStream(p.id),
+          builder: (BuildContext c, AsyncSnapshot<QuerySnapshot<Map<String, dynamic>>> snap) {
+            if (!snap.hasData || snap.data!.docs.isEmpty) return const SizedBox.shrink();
+            final List<PromEntry> list = sortedProms(snap.data!.docs.map(PromEntry.fromDoc).toList());
+            final PromEntry last = list.first;
+            return Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(trG('Functional check-in (PROM)', 'التقييم الوظيفي (PROM)'),
+                      style: TextStyle(color: kInk, fontWeight: FontWeight.w800, fontSize: 13.5)),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: <Widget>[
+                      TagChip(text: '${last.score.round()}% · ${last.instrument}', color: kPrimary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: LinearProgressIndicator(
+                              value: clampD(last.score / 100, 0, 1), minHeight: 10, backgroundColor: kIce, color: kPrimary),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                      '${trG('History', 'السجل')}: ${list.take(8).toList().reversed.map((PromEntry e) => '${e.score.round()}%').join(' → ')} · ${fmtDay(last.time)}',
+                      style: TextStyle(color: kMuted, fontSize: 12)),
+                ],
+              ),
+            );
+          },
+        ),
+      ],
     );
   }
 
@@ -917,6 +994,11 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
                     fontWeight: critical ? FontWeight.w700 : FontWeight.w500,
                   ),
                 ),
+                if (s.painAngles.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text('${trG('Pain reported at', 'الألم عند')}: ${painAnglesText(s.painAngles)}',
+                      style: TextStyle(color: kRed, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                ],
               ],
             ),
           ),
@@ -945,6 +1027,11 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
   late final TextEditingController _note = TextEditingController(text: widget.patient.therapistNote);
   final Map<String, double> _target = <String, double>{};
   final Map<String, int> _reps = <String, int>{};
+  final Map<String, int> _hold = <String, int>{};
+  final Map<String, int> _sets = <String, int>{};
+  final Map<String, int> _rest = <String, int>{};
+  final Map<String, double?> _maxSafe = <String, double?>{};
+  final Set<String> _dirty = <String>{}; // exercises the doctor is currently editing (never overwritten)
   final Set<String> _busy = <String>{};
   String _joint = 'All';
   bool _sendingNote = false;
@@ -953,9 +1040,35 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
   void initState() {
     super.initState();
     for (final ExerciseDef e in kExercises) {
-      final RehabRx? rx = widget.patient.rehabPlan[e.id];
-      _target[e.id] = _snap(e, rx?.target ?? e.target);
-      _reps[e.id] = clampI(rx?.reps ?? 10, 1, 50);
+      _load(e, widget.patient.rehabPlan[e.id]);
+    }
+  }
+
+  void _load(ExerciseDef e, RehabRx? rx) {
+    _target[e.id] = _snap(e, rx?.target ?? e.target);
+    _reps[e.id] = clampI(rx?.reps ?? 10, 1, 50);
+    _hold[e.id] = clampI(rx?.holdSeconds ?? kDefaultHoldSeconds, 0, 10);
+    _sets[e.id] = clampI(rx?.sets ?? kDefaultSets, 1, 10);
+    _rest[e.id] = clampI(rx?.restSeconds ?? kDefaultRestSeconds, 15, 180);
+    _maxSafe[e.id] = rx?.maxSafeAngle;
+  }
+
+  /// The prescription changed in Firestore (e.g. the Adaptive Plan Engine ran): refresh every exercise
+  /// the doctor is not editing right now.
+  @override
+  void didUpdateWidget(RehabPlanPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.patient.id != widget.patient.id) {
+      _dirty.clear();
+      for (final ExerciseDef e in kExercises) {
+        _load(e, widget.patient.rehabPlan[e.id]);
+      }
+      return;
+    }
+    if (rehabPlanSignature(oldWidget.patient.rehabPlan) == rehabPlanSignature(widget.patient.rehabPlan)) return;
+    for (final ExerciseDef e in kExercises) {
+      if (_dirty.contains(e.id)) continue;
+      _load(e, widget.patient.rehabPlan[e.id]);
     }
   }
 
@@ -979,6 +1092,8 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
         return 150;
       case ExerciseKind.spine:
         return 180;
+      case ExerciseKind.hand:
+        return 180;
     }
   }
 
@@ -987,7 +1102,18 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
   Future<void> _saveEx(ExerciseDef e) async {
     setState(() => _busy.add(e.id));
     try {
-      await Repo.saveExercisePlan(widget.patient.id, e.id, _target[e.id]!, _reps[e.id]!);
+      final double? maxA = _maxSafe[e.id];
+      await Repo.saveExercisePlan(
+        widget.patient.id,
+        e.id,
+        _target[e.id]!,
+        _reps[e.id]!,
+        holdSeconds: _hold[e.id],
+        maxSafeAngle: maxA == null ? null : clampD(maxA, _target[e.id]! + 5, 180),
+        sets: _sets[e.id],
+        restSeconds: _rest[e.id],
+      );
+      _dirty.remove(e.id);
       if (mounted) {
         showTbSnack(context, txf('Plan saved for {0} — applied in their AI Coach.', <Object?>[widget.patient.name]), color: kGreen);
       }
@@ -1004,8 +1130,8 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
       await Repo.clearExercisePlan(widget.patient.id, e.id);
       if (mounted) {
         setState(() {
-          _target[e.id] = _snap(e, e.target);
-          _reps[e.id] = 10;
+          _dirty.remove(e.id);
+          _load(e, null);
         });
         showTbSnack(context, tx('Back to the library default.'), color: kNavy, icon: Icons.restart_alt);
       }
@@ -1131,6 +1257,79 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
         '${at == null ? '' : ' · ${fmtDateTime(at)}'}';
   }
 
+  /// Integer stepper row (hold seconds, sets).
+  Widget _stepRow(ExerciseDef e, String label, Map<String, int> store, int min, int max, {String suffix = ''}) {
+    return Row(
+      children: <Widget>[
+        SizedBox(width: 96, child: Text(label, style: TextStyle(color: kMuted, fontSize: 12.5, fontWeight: FontWeight.w700))),
+        IconButton(
+          onPressed: store[e.id]! > min
+              ? () => setState(() {
+                    store[e.id] = store[e.id]! - 1;
+                    _dirty.add(e.id);
+                  })
+              : null,
+          icon: const Icon(Icons.remove),
+        ),
+        SizedBox(
+          width: 40,
+          child: Text('${store[e.id]}$suffix', textAlign: TextAlign.center, style: TextStyle(color: kInk, fontWeight: FontWeight.w900, fontSize: 16)),
+        ),
+        IconButton(
+          onPressed: store[e.id]! < max
+              ? () => setState(() {
+                    store[e.id] = store[e.id]! + 1;
+                    _dirty.add(e.id);
+                  })
+              : null,
+          icon: const Icon(Icons.add),
+        ),
+      ],
+    );
+  }
+
+  /// Optional hard ROM ceiling above the target (switch + slider).
+  Widget _maxLimitRow(ExerciseDef e) {
+    final double? cur = _maxSafe[e.id];
+    final double lo = _target[e.id]! + 5;
+    final double hi = 180;
+    final bool on = cur != null;
+    final double val = clampD(cur ?? lo, lo, hi);
+    return Row(
+      children: <Widget>[
+        SizedBox(
+          width: 96,
+          child: Text(trG('Hard max ROM (optional)', 'حد أقصى للمدى (اختياري)'),
+              style: TextStyle(color: kMuted, fontSize: 12, fontWeight: FontWeight.w700)),
+        ),
+        Switch(
+          value: on,
+          onChanged: (bool v) => setState(() {
+            _maxSafe[e.id] = v ? clampD(_target[e.id]! + 10, lo, hi) : null;
+            _dirty.add(e.id);
+          }),
+        ),
+        Expanded(
+          child: on && hi > lo
+              ? Slider(
+                  value: val,
+                  min: lo,
+                  max: hi,
+                  divisions: clampI(((hi - lo) / 5).round(), 1, 100),
+                  activeColor: kRed,
+                  label: '${val.round()}°',
+                  onChanged: (double v) => setState(() {
+                    _maxSafe[e.id] = (v / 5).round() * 5.0;
+                    _dirty.add(e.id);
+                  }),
+                )
+              : const SizedBox.shrink(),
+        ),
+        if (on) SizedBox(width: 52, child: Text('${val.round()}°', textAlign: TextAlign.end, style: TextStyle(color: kRed, fontWeight: FontWeight.w900))),
+      ],
+    );
+  }
+
   Widget _row(BuildContext context, ExerciseDef e) {
     final bool prescribed = widget.patient.rehabPlan.containsKey(e.id);
     final String? adaptNote = _adaptCaption(widget.patient.rehabPlan[e.id]);
@@ -1184,7 +1383,10 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
                   divisions: ((max - min) / 5).round(),
                   activeColor: kDark ? Colors.white : kPrimary,
                   label: '${_target[e.id]!.round()}°',
-                  onChanged: (double v) => setState(() => _target[e.id] = v),
+                  onChanged: (double v) => setState(() {
+                    _target[e.id] = v;
+                    _dirty.add(e.id);
+                  }),
                 ),
               ),
               SizedBox(
@@ -1197,7 +1399,10 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
             children: <Widget>[
               SizedBox(width: 96, child: Text(tx('Reps per set'), style: TextStyle(color: kMuted, fontSize: 12.5, fontWeight: FontWeight.w700))),
               IconButton(
-                onPressed: _reps[e.id]! > 1 ? () => setState(() => _reps[e.id] = _reps[e.id]! - 1) : null,
+                onPressed: _reps[e.id]! > 1 ? () => setState(() {
+                  _reps[e.id] = _reps[e.id]! - 1;
+                  _dirty.add(e.id);
+                }) : null,
                 icon: const Icon(Icons.remove),
               ),
               SizedBox(
@@ -1205,11 +1410,40 @@ class _RehabPlanPanelState extends State<RehabPlanPanel> {
                 child: Text('${_reps[e.id]}', textAlign: TextAlign.center, style: TextStyle(color: kInk, fontWeight: FontWeight.w900, fontSize: 16)),
               ),
               IconButton(
-                onPressed: _reps[e.id]! < 50 ? () => setState(() => _reps[e.id] = _reps[e.id]! + 1) : null,
+                onPressed: _reps[e.id]! < 50 ? () => setState(() {
+                  _reps[e.id] = _reps[e.id]! + 1;
+                  _dirty.add(e.id);
+                }) : null,
                 icon: const Icon(Icons.add),
               ),
             ],
           ),
+          _stepRow(e, trG('Hold time (0–10s)', 'مدة الثبات (0–10ث)'), _hold, 0, 10, suffix: 's'),
+          _stepRow(e, trG('Sets', 'المجموعات'), _sets, 1, 10),
+          Row(
+            children: <Widget>[
+              SizedBox(width: 96, child: Text(trG('Rest (s)', 'الراحة (ث)'), style: TextStyle(color: kMuted, fontSize: 12.5, fontWeight: FontWeight.w700))),
+              Expanded(
+                child: Slider(
+                  value: _rest[e.id]!.toDouble(),
+                  min: 15,
+                  max: 180,
+                  divisions: 33,
+                  activeColor: kDark ? Colors.white : kPrimary,
+                  label: '${_rest[e.id]}s',
+                  onChanged: (double v) => setState(() {
+                    _rest[e.id] = (v / 5).round() * 5;
+                    _dirty.add(e.id);
+                  }),
+                ),
+              ),
+              SizedBox(
+                width: 52,
+                child: Text('${_rest[e.id]}s', textAlign: TextAlign.end, style: TextStyle(color: kInk, fontWeight: FontWeight.w900)),
+              ),
+            ],
+          ),
+          _maxLimitRow(e),
           const SizedBox(height: 8),
           Wrap(
             spacing: 10,

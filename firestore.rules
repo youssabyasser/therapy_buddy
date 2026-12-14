@@ -8,10 +8,9 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Firebase Auth does NOT verify e-mails at sign-up: this claim is only true after the user clicked the link
-    // (and the client forced an ID-token refresh, see VerifyEmailScreen).
+    // E-mail verification is no longer required: any signed-in account that carries an e-mail address passes.
     function verified() {
-      return signedIn() && request.auth.token.email_verified == true;
+      return signedIn() && request.auth.token.email != null;
     }
 
     function userEmail() {
@@ -60,6 +59,21 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/appConfig/therapistAccess).data.get('enabled', false) == true
           && get(/databases/$(database)/documents/appConfig/therapistAccess).data.get('code', '') is string
           && get(/databases/$(database)/documents/appConfig/therapistAccess).data.get('code', '') == code;
+    }
+
+    // SERVER-SIDE schema + range validation for a new session document.
+    function validSession(d) {
+      return d.pain is int && d.pain >= 1 && d.pain <= 10
+          && d.reps is int && d.reps >= 1 && d.reps <= 100
+          && d.goodReps is int && d.goodReps >= 0 && d.goodReps <= d.reps
+          && d.romPercent is number && d.romPercent >= 0 && d.romPercent <= 150
+          && d.exerciseName is string && d.exerciseName.size() <= 120;
+    }
+
+    // SERVER-SIDE validation for a red-flag pain alert (pain 8-10 only).
+    function validAlert(d) {
+      return d.pain is int && d.pain >= 8 && d.pain <= 10
+          && d.exerciseName is string && d.exerciseName.size() <= 120;
     }
 
     // ------------------------------------------------------------------ appConfig (invite code): admin only
@@ -135,6 +149,16 @@ service cloud.firestore {
       match /clinicalNotes/{noteId} {
         allow read, write: if isStaff();
       }
+
+      // Standardized PROMs (weekly functional questionnaires): the patient writes, staff read, only the admin edits.
+      match /proms/{promId} {
+        allow read: if verified() && (isOwner(uid) || isStaff());
+        allow create: if verified() && isOwner(uid)
+            && request.resource.data.score is number
+            && request.resource.data.score >= 0
+            && request.resource.data.score <= 100;
+        allow update, delete: if isAdmin();
+      }
     }
 
     // ------------------------------------------------------------------ sessions
@@ -142,7 +166,8 @@ service cloud.firestore {
       allow read: if verified() && (resource.data.patientId == request.auth.uid || isStaff());
       // Patients save their own sessions; only the admin may write sessions for someone else (Seed Demo History).
       allow create: if verified()
-          && (request.resource.data.patientId == request.auth.uid || isAdmin());
+          && (request.resource.data.patientId == request.auth.uid || isAdmin())
+          && validSession(request.resource.data);
       allow update, delete: if isAdmin();
     }
 
@@ -151,7 +176,8 @@ service cloud.firestore {
       allow read: if verified() && (resource.data.patientId == request.auth.uid || isStaff());
       allow create: if verified()
           && request.resource.data.patientId == request.auth.uid
-          && request.resource.data.isAcknowledged == false;
+          && request.resource.data.isAcknowledged == false
+          && validAlert(request.resource.data);
       // Therapists / admin acknowledge alerts, changing nothing else.
       allow update: if isStaff()
           && request.resource.data.diff(resource.data).affectedKeys()

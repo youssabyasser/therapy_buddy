@@ -416,7 +416,7 @@ const Map<String, String> kAr = <String, String>{
   'RED FLAG': 'إنذار أحمر',
   'Hello {0}! I\'m your TherapyBuddy rehab assistant. Ask me about your exercises, pain, ice vs heat or appointments — or tap one of the quick questions below.': 'أهلاً {0}! أنا مساعد ثيرابي بادي للتأهيل. اسألني عن تمارينك أو الألم أو الثلج مقابل الحرارة أو المواعيد — أو اضغط على أحد الأسئلة السريعة بالأسفل.',
   'AI Rehab Assistant': 'مساعد التأهيل الذكي',
-  'Powered by Groq · GPT-OSS 20B · not a substitute for your clinician': 'يعمل بواسطة Groq · Llama · لا يغني عن معالجك',
+  'Powered by Groq · GPT-OSS 20B · not a substitute for your clinician': 'يعمل بواسطة Groq · GPT-OSS 20B · لا يغني عن معالجك',
   'Offline guidance mode · add a Groq API key to enable AI answers': 'وضع الإرشاد دون اتصال · أضف مفتاح Groq لتفعيل إجابات الذكاء الاصطناعي',
   'Ask about pain, exercises, ice vs heat, appointments…': 'اسأل عن الألم أو التمارين أو الثلج والحرارة أو المواعيد…',
   'Send': 'إرسال',
@@ -508,6 +508,7 @@ const Map<String, String> kAr = <String, String>{
   'Spine': 'العمود الفقري',
   'Shoulder': 'الكتف',
   'Knee': 'الركبة',
+  'Hand': 'اليد',
   'Elbow': 'الكوع',
   'Follow-up': 'متابعة',
   'Tele-rehab video': 'تأهيل عن بُعد بالفيديو',
@@ -823,7 +824,7 @@ String painDescriptor(int pain) {
 // DOMAIN MODELS
 // =============================================================================
 
-enum ExerciseKind { knee, shoulder, elbow, spine, neck }
+enum ExerciseKind { knee, shoulder, elbow, spine, neck, hand }
 
 class ExerciseDef {
   const ExerciseDef({
@@ -1068,6 +1069,40 @@ const List<ExerciseDef> kExercises = <ExerciseDef>[
     underCue: 'Bend further — bring your hand toward your shoulder (140°).',
     overCue: 'Ease off — keep the upper arm still, no swinging.',
   ),
+  ExerciseDef(
+    id: 'hand_grip',
+    name: 'Full Fist / Grip Flexion',
+    joint: 'Hand',
+    measure: 'Finger flexion (open hand to closed fist)',
+    kind: ExerciseKind.hand,
+    target: 150,
+    rest: 15,
+    tolerance: 15,
+    icon: Icons.pan_tool,
+    description:
+        'Slowly close all four fingers into a full fist, then open the hand flat again. Restores finger flexion, grip strength and tendon glide after injury or surgery.',
+    setupCue: 'Hold one hand up with the palm facing the camera, fingers open and relaxed, about 40 cm away in good light.',
+    goodCue: 'Great fist — squeeze gently, then open your hand fully.',
+    underCue: 'Close your fingers further — curl them toward your palm (150°).',
+    overCue: 'Ease off — a firm, comfortable fist is enough, never force it.',
+  ),
+  ExerciseDef(
+    id: 'hand_half_grip',
+    name: 'Gentle Half-Fist (Early Hand Rehab)',
+    joint: 'Hand',
+    measure: 'Finger flexion (gentle half-fist)',
+    kind: ExerciseKind.hand,
+    target: 90,
+    rest: 15,
+    tolerance: 12,
+    icon: Icons.pan_tool,
+    description:
+        'A gentle half-closed fist that keeps the fingers curled only part-way. Used early in hand rehabilitation to restore comfortable finger movement without stressing healing tissue.',
+    setupCue: 'Hold one hand up with the palm facing the camera, fingers open and relaxed, about 40 cm away in good light.',
+    goodCue: 'Nice gentle curl — hold it softly, then open your hand again.',
+    underCue: 'Curl your fingers a little more — aim for a relaxed half-fist (90°).',
+    overCue: 'Too much — keep it a gentle half-fist (90°) and relax your fingers.',
+  ),
 ];
 
 
@@ -1226,12 +1261,30 @@ const Map<String, Map<String, String>> kExAr = <String, Map<String, String>>{
     'under': 'اثنِ أكثر — قرّب يدك من كتفك (140°).',
     'over': 'خفف — أبقِ العضد ثابتاً بدون تأرجح.',
   },
+  'hand_grip': <String, String>{
+    'name': 'القبضة الكاملة / ثني الأصابع',
+    'measure': 'ثني الأصابع (من اليد المفتوحة إلى القبضة المغلقة)',
+    'description': 'أغلق الأصابع الأربعة ببطء في قبضة كاملة ثم افتح اليد بشكل مسطح. تستعيد ثني الأصابع وقوة القبضة وانزلاق الأوتار بعد الإصابة أو الجراحة.',
+    'setup': 'ارفع يداً واحدة وراحتها نحو الكاميرا والأصابع مفتوحة ومرتخية على بعد نحو 40 سم وفي إضاءة جيدة.',
+    'good': 'قبضة ممتازة — اضغط برفق ثم افتح يدك بالكامل.',
+    'under': 'أغلق أصابعك أكثر — اثنِها نحو راحة يدك (150°).',
+    'over': 'خفف — قبضة ثابتة ومريحة تكفي، لا تجبر يدك.',
+  },
+  'hand_half_grip': <String, String>{
+    'name': 'نصف قبضة لطيفة (تأهيل اليد المبكر)',
+    'measure': 'ثني الأصابع (نصف قبضة لطيفة)',
+    'description': 'قبضة نصف مغلقة لطيفة تثني الأصابع جزئياً فقط. تُستخدم في بداية تأهيل اليد لاستعادة حركة الأصابع المريحة دون إجهاد الأنسجة أثناء الالتئام.',
+    'setup': 'ارفع يداً واحدة وراحتها نحو الكاميرا والأصابع مفتوحة ومرتخية على بعد نحو 40 سم وفي إضاءة جيدة.',
+    'good': 'ثني لطيف جميل — ثبّته برفق ثم افتح يدك مرة أخرى.',
+    'under': 'اثنِ أصابعك قليلاً أكثر — استهدف نصف قبضة مريحة (90°).',
+    'over': 'أكثر من اللازم — اجعلها نصف قبضة لطيفة (90°) وأرخِ أصابعك.',
+  },
 };
 
 /// Default / fallback exercise (the standard knee squat, as in earlier app versions).
 ExerciseDef get kDefaultExercise => kExercises.firstWhere((e) => e.id == 'knee', orElse: () => kExercises.first);
 
-const List<String> kJointFilters = <String>['All', 'Neck', 'Spine', 'Shoulder', 'Knee', 'Elbow'];
+const List<String> kJointFilters = <String>['All', 'Neck', 'Spine', 'Shoulder', 'Knee', 'Elbow', 'Hand'];
 
 ExerciseDef exerciseById(String id) => kExercises.firstWhere((e) => e.id == id, orElse: () => kDefaultExercise);
 
@@ -1253,11 +1306,20 @@ ExerciseDef exerciseByName(String name) {
 
 /// The signed-in user's Firestore profile (users/{uid}).
 
+/// Defaults for the optional dosage fields of a prescription.
+const int kDefaultHoldSeconds = 2;
+const int kDefaultSets = 3;
+const int kDefaultRestSeconds = 60;
+
 /// A therapist-prescribed override for one exercise (users/{patientId}.rehabPlan.{exerciseId}).
 class RehabRx {
   const RehabRx({
     this.target,
     this.reps,
+    this.holdSeconds,
+    this.maxSafeAngle,
+    this.sets,
+    this.restSeconds,
     this.adaptReason,
     this.adaptField,
     this.adaptFrom,
@@ -1266,6 +1328,16 @@ class RehabRx {
   });
   final double? target;
   final int? reps;
+
+  /// Isometric hold at the target (0..10 s, 0 = no hold required). null = default (2 s).
+  final int? holdSeconds;
+
+  /// Optional hard safety ceiling above the target; reaching it stops the rep with a warning.
+  final double? maxSafeAngle;
+
+  /// Sets (1..10) and rest between sets (15..180 s). null = defaults (3 sets, 60 s).
+  final int? sets;
+  final int? restSeconds;
 
   /// Set by the Adaptive Plan Engine when it changed this prescription automatically
   /// ('high_pain' | 'too_hard' | 'too_easy'), with the field ('reps' | 'target'), old/new value and time.
@@ -1285,6 +1357,10 @@ Map<String, RehabRx> parseRehabPlan(dynamic raw) {
       if (v is Map) {
         final dynamic t = v['target'];
         final dynamic r = v['reps'];
+        final dynamic hold = v['holdSeconds'];
+        final dynamic maxA = v['maxSafeAngle'];
+        final dynamic sets = v['sets'];
+        final dynamic rest = v['restSeconds'];
         final dynamic from = v['adaptFrom'];
         final dynamic to = v['adaptTo'];
         final dynamic at = v['adaptAt'];
@@ -1293,6 +1369,10 @@ Map<String, RehabRx> parseRehabPlan(dynamic raw) {
         out[k.toString()] = RehabRx(
           target: t is num ? t.toDouble() : null,
           reps: r is num ? r.toInt() : null,
+          holdSeconds: hold is num ? clampI(hold.toInt(), 0, 10) : null,
+          maxSafeAngle: maxA is num && maxA > 0 ? maxA.toDouble() : null,
+          sets: sets is num ? clampI(sets.toInt(), 1, 10) : null,
+          restSeconds: rest is num ? clampI(rest.toInt(), 15, 180) : null,
           adaptReason: reason is String ? reason : null,
           adaptField: field is String ? field : null,
           adaptFrom: from is num ? from.toDouble() : null,
@@ -1305,8 +1385,24 @@ Map<String, RehabRx> parseRehabPlan(dynamic raw) {
   return out;
 }
 
-String rehabPlanSignature(Map<String, RehabRx> plan) =>
-    plan.entries.map((MapEntry<String, RehabRx> e) => '${e.key}:${e.value.target}:${e.value.reps}').join(',');
+String rehabPlanSignature(Map<String, RehabRx> plan) => plan.entries
+    .map((MapEntry<String, RehabRx> e) =>
+        '${e.key}:${e.value.target}:${e.value.reps}:${e.value.holdSeconds}:${e.value.maxSafeAngle}:${e.value.sets}:${e.value.restSeconds}')
+    .join(',');
+
+/// users/{uid}.healthyBaselines = { exerciseId: average peak angle of the healthy side }.
+Map<String, double> parseBaselines(dynamic raw) {
+  final Map<String, double> out = <String, double>{};
+  if (raw is Map) {
+    raw.forEach((dynamic k, dynamic v) {
+      if (v is num && v.isFinite && v > 0) out[k.toString()] = v.toDouble();
+    });
+  }
+  return out;
+}
+
+String baselinesSignature(Map<String, double> b) =>
+    b.entries.map((MapEntry<String, double> e) => '${e.key}=${e.value.toStringAsFixed(1)}').join(',');
 
 class UserProfile {
   const UserProfile({
@@ -1321,6 +1417,7 @@ class UserProfile {
     this.therapistNoteBy = '',
     this.therapistNoteAt,
     this.lastSessionDate = '',
+    this.healthyBaselines = const <String, double>{},
   });
 
   final String uid;
@@ -1334,11 +1431,12 @@ class UserProfile {
   final String therapistNoteBy;
   final DateTime? therapistNoteAt;
   final String lastSessionDate; // 'YYYY-MM-DD' of the last saved session ('' = never)
+  final Map<String, double> healthyBaselines; // exerciseId -> healthy-side average peak angle (for the LSI)
 
   /// Streak that is still alive (last session today or yesterday), else 0.
   int get effectiveStreak => effectiveStreakOf(streakDays, lastSessionDate);
 
-  String get planSig => '$therapistNote|$therapistNoteBy|${rehabPlanSignature(rehabPlan)}';
+  String get planSig => '$therapistNote|$therapistNoteBy|${rehabPlanSignature(rehabPlan)}|${baselinesSignature(healthyBaselines)}';
 
   bool get isTherapist => role == 'therapist';
   bool get isAdmin => email.trim().toLowerCase() == kAdminEmail.trim().toLowerCase();
@@ -1356,6 +1454,7 @@ class UserProfile {
         therapistNoteBy: therapistNoteBy,
         therapistNoteAt: therapistNoteAt,
         lastSessionDate: lastSessionDate,
+        healthyBaselines: healthyBaselines,
       );
   String get firstName {
     final List<String> parts = name.trim().split(' ').where((w) => w.isNotEmpty).toList();
@@ -1376,6 +1475,7 @@ class UserProfile {
       therapistNoteBy: (d['therapistNoteBy'] as String?) ?? '',
       therapistNoteAt: (d['therapistNoteAt'] as Timestamp?)?.toDate(),
       lastSessionDate: (d['lastSessionDate'] as String?) ?? '',
+      healthyBaselines: parseBaselines(d['healthyBaselines']),
     );
   }
 }
@@ -1395,9 +1495,11 @@ class Patient {
     this.therapistNote = '',
     this.therapistNoteAt,
     this.lastSessionDate = '',
+    this.healthyBaselines = const <String, double>{},
   });
 
   final String lastSessionDate;
+  final Map<String, double> healthyBaselines;
   int get effectiveStreak => effectiveStreakOf(streakDays, lastSessionDate);
   final Map<String, RehabRx> rehabPlan;
   final String therapistNote;
@@ -1424,6 +1526,7 @@ class Patient {
       therapistNote: (d['therapistNote'] as String?) ?? '',
       therapistNoteAt: (d['therapistNoteAt'] as Timestamp?)?.toDate(),
       lastSessionDate: (d['lastSessionDate'] as String?) ?? '',
+      healthyBaselines: parseBaselines(d['healthyBaselines']),
     );
   }
 }
@@ -1523,6 +1626,7 @@ class SessionLog {
     required this.time,
     this.difficulty = kDiffJustRight,
     this.adaptation,
+    this.painAngles = const <double>[],
   });
 
   final String id;
@@ -1541,6 +1645,7 @@ class SessionLog {
   final DateTime time;
   final String difficulty; // 'Too Easy' | 'Just Right' | 'Too Hard'
   final PlanAdjustment? adaptation; // plan change the Adaptive Plan Engine made after this session
+  final List<double> painAngles; // joint angles (deg) at which the patient reported pain during the set
 
   SessionLog withAdaptation(PlanAdjustment? a) => SessionLog(
         id: id,
@@ -1559,6 +1664,7 @@ class SessionLog {
         time: time,
         difficulty: difficulty,
         adaptation: a,
+        painAngles: painAngles,
       );
 
   bool get isCritical => pain >= 8;
@@ -1568,16 +1674,18 @@ class SessionLog {
         'patientId': patientId,
         'patientName': patientName,
         'exerciseId': exerciseId,
-        'exerciseName': exerciseName,
+        'exerciseName': exerciseName.length > 120 ? exerciseName.substring(0, 120) : exerciseName,
         'joint': joint,
-        'reps': reps,
-        'goodReps': goodReps,
+        // Values are clamped to the same ranges firestore.rules enforces on create.
+        'reps': clampI(reps, 1, 100),
+        'goodReps': clampI(goodReps, 0, clampI(reps, 1, 100)),
         'peakAngle': peakAngle,
         'target': target,
-        'romPercent': romPercent,
-        'pain': pain,
+        'romPercent': clampD(romPercent, 0, 150),
+        'pain': clampI(pain, 1, 10),
         'symptoms': symptoms,
         'difficulty': difficulty,
+        if (painAngles.isNotEmpty) 'painAngles': painAngles.take(50).toList(),
         if (adaptation != null) 'adaptation': adaptation!.toMap(),
         'timestamp': Timestamp.fromDate(time),
       };
@@ -1603,6 +1711,10 @@ class SessionLog {
       time: (j['timestamp'] as Timestamp?)?.toDate() ?? DateTime.now(),
       difficulty: normalizeDifficulty(j['difficulty']),
       adaptation: PlanAdjustment.tryParse(j['adaptation']),
+      painAngles: ((j['painAngles'] as List<dynamic>?) ?? <dynamic>[])
+          .whereType<num>()
+          .map((num e) => e.toDouble())
+          .toList(),
     );
   }
 }
@@ -1771,6 +1883,158 @@ Set<String> computeBadges({
   }
   return earned;
 }
+
+// ---------------------------------------------------------------- LSI (limb symmetry)
+/// Joints where a healthy opposite side exists to compare with.
+const Set<ExerciseKind> kUnilateralKinds = <ExerciseKind>{
+  ExerciseKind.knee,
+  ExerciseKind.shoulder,
+  ExerciseKind.elbow,
+  ExerciseKind.hand,
+};
+
+/// LSI % = injured peak / healthy baseline * 100, clamped to 0..120. null without a baseline.
+double? lsiPercent(double? healthyBaseline, double injuredPeak) {
+  if (healthyBaseline == null || healthyBaseline <= 0) return null;
+  return clampD(injuredPeak / healthyBaseline * 100, 0, 120);
+}
+
+/// Latest LSI % per exercise id (only exercises that have BOTH a baseline and a saved session).
+/// [sessionsAsc] must be sorted oldest to newest.
+Map<String, double> lsiByExercise(Map<String, double> baselines, List<SessionLog> sessionsAsc) {
+  final Map<String, double> out = <String, double>{};
+  baselines.forEach((String id, double base) {
+    for (int i = sessionsAsc.length - 1; i >= 0; i--) {
+      if (sessionsAsc[i].exerciseId != id) continue;
+      final double? v = lsiPercent(base, sessionsAsc[i].peakAngle);
+      if (v != null) out[id] = v;
+      break;
+    }
+  });
+  return out;
+}
+
+/// "Symmetry (LSI): 88% of healthy side" (EN) / Arabic equivalent.
+String lsiText(double v, {bool? arabic}) {
+  final bool ar = arabic ?? kArabic;
+  return ar ? 'التماثل (LSI): ${v.round()}% من الجانب السليم' : 'Symmetry (LSI): ${v.round()}% of healthy side';
+}
+
+/// Painful-arc text for one session, e.g. "85°, 92°" ('' when none).
+String painAnglesText(List<double> a) => a.map((double e) => '${e.round()}°').join(', ');
+
+// ---------------------------------------------------------------- PROMs
+/// One item of a short functional questionnaire (0-4 Likert: 0 = no difficulty ... 4 = extreme / unable).
+class PromQuestion {
+  const PromQuestion(this.en, this.ar);
+  final String en;
+  final String ar;
+  String get text => kArabic ? ar : en;
+}
+
+class PromDef {
+  const PromDef({required this.instrument, required this.instrumentAr, required this.questions});
+  final String instrument;
+  final String instrumentAr;
+  final List<PromQuestion> questions;
+  String get name => kArabic ? instrumentAr : instrument;
+}
+
+/// 0-4 answer labels (same scale for every questionnaire).
+const List<String> kPromScaleEn = <String>['None', 'Mild', 'Moderate', 'Severe', 'Extreme / unable'];
+const List<String> kPromScaleAr = <String>['لا يوجد', 'خفيف', 'متوسط', 'شديد', 'شديد جداً / لا أستطيع'];
+
+const List<PromQuestion> _quickDashItems = <PromQuestion>[
+  PromQuestion('Difficulty opening a tight or new jar', 'صعوبة في فتح برطمان محكم أو جديد'),
+  PromQuestion('Difficulty doing heavy household chores (washing floors or walls)', 'صعوبة في أعمال المنزل الشاقة (غسل الأرضيات أو الجدران)'),
+  PromQuestion('Difficulty carrying a shopping bag or briefcase', 'صعوبة في حمل كيس مشتريات أو حقيبة'),
+  PromQuestion('Difficulty placing an object on a shelf above your head', 'صعوبة في وضع شيء على رف فوق مستوى الرأس'),
+  PromQuestion('Arm, shoulder or hand pain limiting your daily activities', 'ألم الذراع أو الكتف أو اليد يحد من أنشطتك اليومية'),
+];
+
+/// Compact 5-item functional check-ins, keyed by the joint filter name. Score 0-100% (100% = full function).
+const Map<String, PromDef> kProms = <String, PromDef>{
+  'Knee': PromDef(
+    instrument: 'KOOS-JR (Short)',
+    instrumentAr: 'KOOS-JR (مختصر)',
+    questions: <PromQuestion>[
+      PromQuestion('Difficulty going up or down stairs', 'صعوبة في صعود أو نزول الدرج'),
+      PromQuestion('Difficulty rising from sitting', 'صعوبة في النهوض من وضع الجلوس'),
+      PromQuestion('Difficulty standing upright', 'صعوبة في الوقوف منتصباً'),
+      PromQuestion('Difficulty walking on a flat surface', 'صعوبة في المشي على سطح مستو'),
+      PromQuestion('Difficulty straightening your knee fully', 'صعوبة في فرد الركبة بالكامل'),
+    ],
+  ),
+  'Shoulder': PromDef(instrument: 'QuickDASH (Short)', instrumentAr: 'QuickDASH (مختصر)', questions: _quickDashItems),
+  'Elbow': PromDef(instrument: 'QuickDASH (Short)', instrumentAr: 'QuickDASH (مختصر)', questions: _quickDashItems),
+  'Hand': PromDef(instrument: 'QuickDASH (Short)', instrumentAr: 'QuickDASH (مختصر)', questions: _quickDashItems),
+  'Spine': PromDef(
+    instrument: 'ODI (Short)',
+    instrumentAr: 'ODI (مختصر)',
+    questions: <PromQuestion>[
+      PromQuestion('Back pain intensity right now', 'شدة ألم الظهر الآن'),
+      PromQuestion('Difficulty lifting objects from the floor', 'صعوبة في رفع الأشياء من الأرض'),
+      PromQuestion('Difficulty walking longer distances', 'صعوبة في المشي لمسافات أطول'),
+      PromQuestion('Difficulty sitting for a long time', 'صعوبة في الجلوس لفترة طويلة'),
+      PromQuestion('Sleep disturbed by back pain', 'اضطراب النوم بسبب ألم الظهر'),
+    ],
+  ),
+  'Neck': PromDef(
+    instrument: 'NDI (Short)',
+    instrumentAr: 'NDI (مختصر)',
+    questions: <PromQuestion>[
+      PromQuestion('Neck pain intensity right now', 'شدة ألم الرقبة الآن'),
+      PromQuestion('Difficulty lifting objects', 'صعوبة في رفع الأشياء'),
+      PromQuestion('Difficulty reading or looking at a screen', 'صعوبة في القراءة أو النظر إلى الشاشة'),
+      PromQuestion('Difficulty driving or turning your head', 'صعوبة في القيادة أو تدوير الرأس'),
+      PromQuestion('Sleep disturbed by neck pain', 'اضطراب النوم بسبب ألم الرقبة'),
+    ],
+  ),
+};
+
+const List<String> kPromJoints = <String>['Knee', 'Shoulder', 'Elbow', 'Hand', 'Spine', 'Neck'];
+
+/// Score 0-100% from 0-4 answers: 100% = no difficulty at all (full function).
+double promScore(List<int> answers) {
+  if (answers.isEmpty) return 0;
+  final int sum = answers.fold<int>(0, (int a, int b) => a + clampI(b, 0, 4));
+  return clampD(100 - sum / (answers.length * 4) * 100, 0, 100);
+}
+
+/// users/{uid}/proms/{promId}
+class PromEntry {
+  const PromEntry({
+    required this.id,
+    required this.joint,
+    required this.instrument,
+    required this.score,
+    required this.time,
+  });
+
+  final String id;
+  final String joint;
+  final String instrument;
+  final double score; // 0-100, 100 = full function
+  final DateTime time;
+
+  factory PromEntry.fromDoc(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    final Map<String, dynamic> d = doc.data();
+    return PromEntry(
+      id: doc.id,
+      joint: (d['joint'] as String?) ?? '',
+      instrument: (d['instrument'] as String?) ?? '',
+      score: ((d['score'] as num?) ?? 0).toDouble(),
+      time: (d['timestamp'] as Timestamp?)?.toDate() ?? DateTime.now(),
+    );
+  }
+}
+
+/// Newest first.
+List<PromEntry> sortedProms(List<PromEntry> all) {
+  final List<PromEntry> l = <PromEntry>[...all]..sort((PromEntry a, PromEntry b) => b.time.compareTo(a.time));
+  return l;
+}
+
 
 TextDirection textDirFor(String s) {
   for (final int r in s.runes) {
